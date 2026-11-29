@@ -236,7 +236,7 @@ fun ResourceManagerScreen(
                 }
 
                 Text(
-                    text = "支持多选多个 APK/ZIP 图标包，12 线程并发解析并在导入后自动去重、整理全部映射规则（已映射 $mappedIconCount 枚），直接生成完整汇总包。",
+                    text = "支持多选多个 APK/ZIP 图标包，8 线程并发解析并在导入后自动去重、整理全部映射规则（已映射 $mappedIconCount 枚），直接生成完整汇总包。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1076,7 +1076,7 @@ private fun ConsolidatedMasterPackCard(
                 }
             } else {
                 Text(
-                    text = "当前工程共有 $packCount 组来源包、$currentIconCount 枚图标、$currentActiveRuleCount 条生效规则（$currentCandidateRuleCount 条候选）。点击下方按钮用 12 线程自动去重整理并生成完整汇总包。",
+                    text = "当前工程共有 $packCount 组来源包、$currentIconCount 枚图标、$currentActiveRuleCount 条生效规则（$currentCandidateRuleCount 条候选）。点击下方按钮用 8 线程自动去重整理并生成完整汇总包。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1101,7 +1101,7 @@ private fun ConsolidatedMasterPackCard(
                     } else {
                         Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(if (zipFile != null) "12线程重新整理" else "整理并生成汇总包", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(if (zipFile != null) "8线程重新整理" else "整理并生成汇总包", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 OutlinedButton(

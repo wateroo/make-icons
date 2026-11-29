@@ -720,7 +720,7 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
                         _importState.value = WorkerProgressState(
                             isRunning = true,
                             progress = info.progress.getInt(ImportPackWorker.KEY_PROGRESS, 5),
-                            message = info.progress.getString(ImportPackWorker.KEY_MESSAGE) ?: "正在 12 线程导入 $label…"
+                            message = info.progress.getString(ImportPackWorker.KEY_MESSAGE) ?: "正在 8 线程导入 $label…"
                         )
                     }
                     WorkInfo.State.SUCCEEDED -> {
@@ -743,7 +743,7 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
         val proj = activeProject.value ?: return
         if (_consolidationState.value.isRunning || _importState.value.isRunning) return
         viewModelScope.launch {
-            _consolidationState.value = WorkerProgressState(isRunning = true, progress = 5, message = "正在启动 12 线程整理与去重…")
+            _consolidationState.value = WorkerProgressState(isRunning = true, progress = 5, message = "正在启动 8 线程整理与去重…")
             runCatching {
                 ConsolidationEngine.consolidateAndBuildMasterPackSuspend(
                     project = proj,

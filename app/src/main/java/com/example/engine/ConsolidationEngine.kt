@@ -91,7 +91,7 @@ data class ConsolidatedPackSummary(
 }
 
 /**
- * Automatically consolidates multiple imported icon packs / icon ZIPs using 12 worker threads:
+ * Automatically consolidates multiple imported icon packs / icon ZIPs using 8 worker threads:
  * 1) Verifies icon hashes in parallel;
  * 2) Deduplicates exact & visually similar icons while preserving rule provenance;
  * 3) Organizes & deduplicates all component/package mapping rules with single-active invariant;
@@ -100,7 +100,7 @@ data class ConsolidatedPackSummary(
 @OptIn(ExperimentalCoroutinesApi::class)
 object ConsolidationEngine {
 
-    const val WORKER_CONCURRENCY = 12
+    const val WORKER_CONCURRENCY = 8
     private const val REPORT_FILE_NAME = "consolidation_report.json"
 
     private fun parallelWorkerDispatcher() =
@@ -133,13 +133,13 @@ object ConsolidationEngine {
         val originalIconCount = rawIcons.size
         val originalRuleCount = rawBindings.size
 
-        // 1. 12-thread hash verification / repair & missing-file filtering
+        // 1. 8-thread hash verification / repair & missing-file filtering
         onProgress(15, "$WORKER_CONCURRENCY 线程校验图标指纹与文件完整性…")
         val verifiedIcons = mutableListOf<IconAssetEntity>()
         val totalRaw = rawIcons.size.coerceAtLeast(1)
         val checkedCounter = AtomicInteger(0)
 
-        for (batch in rawIcons.chunked(60)) {
+        for (batch in rawIcons.chunked(32)) {
             val batchVerified = coroutineScope {
                 batch.map { icon ->
                     async(worker) {
@@ -363,7 +363,7 @@ object ConsolidationEngine {
             writeTextEntry(zos, "mapping.json", mappingJson)
             writeTextEntry(zos, REPORT_FILE_NAME, reportJson)
 
-            for (batch in normalizedSurvivingIcons.chunked(60)) {
+            for (batch in normalizedSurvivingIcons.chunked(32)) {
                 val loadedBytes = coroutineScope {
                     batch.map { icon ->
                         async(worker) {

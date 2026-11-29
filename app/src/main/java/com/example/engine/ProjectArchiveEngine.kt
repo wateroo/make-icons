@@ -34,7 +34,7 @@ import java.util.zip.ZipOutputStream
 @OptIn(ExperimentalCoroutinesApi::class)
 object ProjectArchiveEngine {
 
-    const val WORKER_CONCURRENCY = 12
+    const val WORKER_CONCURRENCY = 8
 
     private fun parallelWorkerDispatcher() =
         Dispatchers.IO.limitedParallelism(WORKER_CONCURRENCY)
@@ -776,14 +776,14 @@ object ProjectArchiveEngine {
                 }
             }
 
-            // 3. Multi-threaded bounded pipeline (12 threads): sequential ZIP byte pre-read (60/batch) -> parallel CPU decode/trim/hash/save
+            // 3. Multi-threaded bounded pipeline (8 threads): sequential ZIP byte pre-read (32/batch) -> parallel CPU decode/trim/hash/save
             val seenCompIconPairs = HashSet<String>()
             val usedFileNames = HashSet<String>()
             val total = candidates.size.coerceAtLeast(1)
             val completedCounter = AtomicInteger(0)
             val workerDispatcher = parallelWorkerDispatcher()
 
-            for (batch in candidates.chunked(60)) {
+            for (batch in candidates.chunked(32)) {
                 val preparedBatch = batch.map { entry ->
                     val rawFileBase = entry.name.substringAfterLast('/').substringBeforeLast('.')
                     val folderName = entry.name.substringBeforeLast('/', "").substringAfterLast('/', "")

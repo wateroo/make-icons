@@ -40,8 +40,8 @@ class ImportPackWorker(
             setForeground(
                 createForegroundInfo(
                     0,
-                    if (totalFiles > 1) "准备 12 线程批量导入 $totalFiles 个资源包…"
-                    else "准备 12 线程导入 ${fileNames.firstOrNull() ?: "资源包"}…"
+                    if (totalFiles > 1) "准备 8 线程批量导入 $totalFiles 个资源包…"
+                    else "准备 8 线程导入 ${fileNames.firstOrNull() ?: "资源包"}…"
                 )
             )
         }
@@ -134,18 +134,20 @@ class ImportPackWorker(
                     KEY_MESSAGE to "已分组保存「$lastPackName」：$totalImportedIcons 个图标，$totalImportedBindings 条包名映射"
                 )
             )
-        } catch (e: Exception) {
-            Result.failure(workDataOf(KEY_MESSAGE to "导入失败: ${e.message ?: "未知错误"}"))
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(workDataOf(KEY_MESSAGE to "导入失败: ${t.message ?: t.javaClass.simpleName}"))
         }
     }
 
-    override suspend fun getForegroundInfo(): ForegroundInfo = createForegroundInfo(0, "正在后台 12 线程导入与整理图标资源…")
+    override suspend fun getForegroundInfo(): ForegroundInfo = createForegroundInfo(0, "正在后台 8 线程导入与整理图标资源…")
 
     private fun createForegroundInfo(progress: Int, text: String): ForegroundInfo {
         val channelId = ensureChannel(applicationContext)
         val notification = NotificationCompat.Builder(applicationContext, channelId)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("图标工坊 12 线程导入与整理")
+            .setContentTitle("图标工坊 8 线程导入与整理")
             .setContentText(text)
             .setOngoing(true)
             .setProgress(100, progress, progress == 0)

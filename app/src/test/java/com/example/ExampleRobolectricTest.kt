@@ -542,11 +542,11 @@ class ExampleRobolectricTest {
 
     @Test
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
-    fun `12-thread consolidation deduplicates multiple imported packs into one complete master pack`() {
-        assertEquals(12, ProjectArchiveEngine.WORKER_CONCURRENCY)
-        assertEquals(12, StreamingApkPackager.WORKER_CONCURRENCY)
-        assertEquals(12, PackExportGenerators.WORKER_CONCURRENCY)
-        assertEquals(12, ConsolidationEngine.WORKER_CONCURRENCY)
+    fun `8-thread consolidation deduplicates multiple imported packs into one complete master pack`() {
+        assertEquals(8, ProjectArchiveEngine.WORKER_CONCURRENCY)
+        assertEquals(8, StreamingApkPackager.WORKER_CONCURRENCY)
+        assertEquals(8, PackExportGenerators.WORKER_CONCURRENCY)
+        assertEquals(8, ConsolidationEngine.WORKER_CONCURRENCY)
 
         val context = ApplicationProvider.getApplicationContext<Context>()
         val fileVault = FileVault(context)

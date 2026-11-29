@@ -31,7 +31,7 @@ import java.util.zip.ZipOutputStream
 @OptIn(ExperimentalCoroutinesApi::class)
 object StreamingApkPackager {
 
-    const val WORKER_CONCURRENCY = 12
+    const val WORKER_CONCURRENCY = 8
 
     private fun parallelWorkerDispatcher() =
         Dispatchers.IO.limitedParallelism(WORKER_CONCURRENCY)
@@ -71,7 +71,7 @@ object StreamingApkPackager {
         val completed = AtomicInteger(0)
         val worker = parallelWorkerDispatcher()
 
-        for (batch in plan.icons.chunked(36)) {
+        for (batch in plan.icons.chunked(24)) {
             coroutineScope {
                 batch.map { entry ->
                     async(worker) {
@@ -257,7 +257,7 @@ object StreamingApkPackager {
 @OptIn(ExperimentalCoroutinesApi::class)
 object PackExportGenerators {
 
-    const val WORKER_CONCURRENCY = 12
+    const val WORKER_CONCURRENCY = 8
 
     private fun parallelWorkerDispatcher() =
         Dispatchers.IO.limitedParallelism(WORKER_CONCURRENCY)
@@ -324,7 +324,7 @@ object PackExportGenerators {
             writeBitmapEntry(zos, "icons/iconupon.png", uponBmp)
             backBmp.recycle(); maskBmp.recycle(); uponBmp.recycle()
 
-            for (batch in plan.icons.chunked(36)) {
+            for (batch in plan.icons.chunked(24)) {
                 val encodedBatch = coroutineScope {
                     batch.map { entry ->
                         async(worker) {
@@ -405,7 +405,7 @@ object PackExportGenerators {
         ZipOutputStream(BufferedOutputStream(FileOutputStream(outFile), 65536)).use { zos ->
             writeStringEntry(zos, "description.xml", descXml)
 
-            for (batch in targets.chunked(36)) {
+            for (batch in targets.chunked(24)) {
                 val encodedBatch = coroutineScope {
                     batch.map { (pkg, iconEntry) ->
                         async(worker) {

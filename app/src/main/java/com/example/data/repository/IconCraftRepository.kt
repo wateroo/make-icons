@@ -348,7 +348,7 @@ class IconCraftRepository(
         val packIcons = dao.getIconsByPack(projectId, packId)
         dao.deleteBindingsByPackId(projectId, packId)
         if (packIcons.isNotEmpty()) {
-            dao.deleteBindingsByIconIds(projectId, packIcons.map { it.iconId })
+            deleteBindingsByIconIds(projectId, packIcons.map { it.iconId })
             dao.deleteIconsByPackId(projectId, packId)
             packIcons.forEach { fileVault.deleteIconFiles(projectId, it.iconId, it.originalFilePath) }
         }
@@ -373,7 +373,10 @@ class IconCraftRepository(
     }
 
     suspend fun updateIconOverrides(iconIds: List<String>, hasOverride: Boolean, recipeJson: String?) {
-        if (iconIds.isNotEmpty()) dao.updateIconOverrides(iconIds, hasOverride, recipeJson)
+        if (iconIds.isEmpty()) return
+        for (chunk in iconIds.chunked(500)) {
+            dao.updateIconOverrides(chunk, hasOverride, recipeJson)
+        }
     }
 
     suspend fun deleteIcons(projectId: String, iconIds: List<String>) {
