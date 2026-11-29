@@ -20,6 +20,12 @@ class FileVault(private val context: Context) {
     fun projectThumbsDir(projectId: String): File =
         File(rootDir, "projects/$projectId/thumbs").apply { mkdirs() }
 
+    fun packDir(projectId: String, folderSlug: String): File =
+        File(rootDir, "projects/$projectId/packs/$folderSlug").apply { mkdirs() }
+
+    fun packIconsDir(projectId: String, folderSlug: String): File =
+        File(packDir(projectId, folderSlug), "icons").apply { mkdirs() }
+
     fun keystoreDir(): File =
         File(rootDir, "keystore").apply { mkdirs() }
 
@@ -35,9 +41,20 @@ class FileVault(private val context: Context) {
     fun saveNormalizedIconAndThumb(
         projectId: String,
         iconId: String,
-        bitmap512: Bitmap
+        bitmap512: Bitmap,
+        packFolderSlug: String? = null,
+        preferredFileName: String? = null
     ): Pair<File, File> {
-        val iconFile = File(projectIconsDir(projectId), "$iconId.png")
+        val targetIconsDir = if (!packFolderSlug.isNullOrBlank()) {
+            packIconsDir(projectId, packFolderSlug)
+        } else {
+            projectIconsDir(projectId)
+        }
+        val baseName = preferredFileName?.takeIf { it.isNotBlank() } ?: iconId
+        var iconFile = File(targetIconsDir, "$baseName.png")
+        if (iconFile.exists() && preferredFileName != null) {
+            iconFile = File(targetIconsDir, "${baseName}_${iconId.take(6)}.png")
+        }
         FileOutputStream(iconFile).use { out ->
             bitmap512.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
@@ -51,9 +68,13 @@ class FileVault(private val context: Context) {
         FileOutputStream(thumbFile).use { out ->
             thumbBitmap.compress(Bitmap.CompressFormat.PNG, 92, out)
         }
-        memoryThumbCache.put(iconId, thumbBitmap)
         if (thumbBitmap !== bitmap512) {
-            thumbBitmap.recycle()
+            // Store a fresh copy in memory cache or cache before recycling?
+            // Note: do NOT recycle thumbBitmap if it's placed into memoryThumbCache!
+            memoryThumbCache.put(iconId, thumbBitmap)
+        } else {
+            val copy = thumbBitmap.config?.let { thumbBitmap.copy(it, false) }
+            if (copy != null) memoryThumbCache.put(iconId, copy)
         }
         return iconFile to thumbFile
     }
@@ -80,9 +101,25 @@ class FileVault(private val context: Context) {
         File(rootDir, "projects/$projectId").deleteRecursively()
     }
 
-    fun deleteIconFiles(projectId: String, iconId: String) {
+    fun deletePackDir(dirPath: String) {
+        if (dirPath.isNotBlank()) {
+            File(dirPath).deleteRecursively()
+        }
+    }
+
+    fun computeDirSizeBytes(dirPath: String): Long {
+        if (dirPath.isBlank()) return 0L
+        val root = File(dirPath)
+        if (!root.exists()) return 0L
+        return root.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
+    fun deleteIconFiles(projectId: String, iconId: String, originalFilePath: String? = null) {
         memoryThumbCache.remove(iconId)
         File(projectIconsDir(projectId), "$iconId.png").delete()
+        if (!originalFilePath.isNullOrBlank()) {
+            File(originalFilePath).delete()
+        }
         File(projectThumbsDir(projectId), "$iconId.png").delete()
     }
 

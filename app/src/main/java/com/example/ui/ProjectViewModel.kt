@@ -15,6 +15,7 @@ import androidx.work.workDataOf
 import com.example.data.local.AppEntryEntity
 import com.example.data.local.BindingRuleEntity
 import com.example.data.local.IconAssetEntity
+import com.example.data.local.IconPackEntity
 import com.example.data.local.ProjectEntity
 import com.example.data.local.SettingsDataStore
 import com.example.data.local.StudioPreferences
@@ -92,6 +93,11 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
         .flatMapLatest { repository.observeApps(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val packs: StateFlow<List<IconPackEntity>> = _activeProjectId
+        .filterNotNull()
+        .flatMapLatest { repository.observePacks(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val icons: StateFlow<List<IconAssetEntity>> = _activeProjectId
         .filterNotNull()
         .flatMapLatest { repository.observeIcons(it) }
@@ -122,6 +128,9 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
 
     private val _readyShareFile = MutableSharedFlow<Pair<File, String>>(extraBufferCapacity = 2)
     val readyShareFile = _readyShareFile.asSharedFlow()
+
+    private val _readyExportedPackFile = MutableSharedFlow<File>(extraBufferCapacity = 2)
+    val readyExportedPackFile = _readyExportedPackFile.asSharedFlow()
 
     val preFlightReport: StateFlow<PreFlightReport> = combine(activeProject, icons, bindings) { proj, iconList, bindList ->
         if (proj == null) PreFlightReport()
@@ -199,7 +208,8 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
                 apps = apps.value,
                 icons = icons.value,
                 bindings = bindings.value,
-                fileVault = repository.fileVault
+                fileVault = repository.fileVault,
+                packs = packs.value
             )
             _readyShareFile.tryEmit(file to "application/zip")
             _snackbarMessages.tryEmit("已打包工程备份：${file.name}")
@@ -215,6 +225,7 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
             }
             repository.updateProject(bundle.project)
             repository.upsertApps(bundle.apps)
+            repository.upsertPacks(bundle.packs)
             repository.upsertIcons(bundle.icons)
             repository.upsertBindings(bundle.bindings)
             withContext(Dispatchers.Main) {
@@ -338,8 +349,15 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             val currentApps = apps.value
             val currentIcons = icons.value
-            val boundComps = bindings.value.map { it.componentInfo }.toSet()
-            val unadapted = currentApps.filter { !boundComps.contains(it.componentInfo) }
+            val activeRules = bindings.value.filter { it.isActive }
+            val boundComps = activeRules.map { it.componentInfo }.toSet()
+            val boundPkgs = activeRules.mapNotNull {
+                it.packageName.ifBlank { BindingRuleEntity.extractPackageName(it.componentInfo) }
+                    .takeIf(String::isNotBlank)?.lowercase()
+            }.toSet()
+            val unadapted = currentApps.filter {
+                !boundComps.contains(it.componentInfo) && !boundPkgs.contains(it.packageName.lowercase())
+            }
 
             val newRules = mutableListOf<BindingRuleEntity>()
             for (app in unadapted) {
@@ -352,7 +370,11 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
                             iconId = match.icon.iconId,
                             componentInfo = app.componentInfo,
                             isDynamicCalendar = app.label.contains("日历") || app.packageName.contains("calendar"),
-                            matchConfidence = match.score
+                            matchConfidence = match.score,
+                            packageName = app.packageName,
+                            packId = match.icon.packId,
+                            sourcePackName = match.icon.sourcePackName,
+                            isActive = true
                         )
                     )
                 }
@@ -370,8 +392,17 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
     fun batchRedrawUnadapted() {
         val pid = _activeProjectId.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            val boundComps = bindings.value.map { it.componentInfo }.toSet()
-            val targets = apps.value.filter { it.isInstalled && !boundComps.contains(it.componentInfo) }
+            val activeRules = bindings.value.filter { it.isActive }
+            val boundComps = activeRules.map { it.componentInfo }.toSet()
+            val boundPkgs = activeRules.mapNotNull {
+                it.packageName.ifBlank { BindingRuleEntity.extractPackageName(it.componentInfo) }
+                    .takeIf(String::isNotBlank)?.lowercase()
+            }.toSet()
+            val targets = apps.value.filter {
+                it.isInstalled &&
+                    !boundComps.contains(it.componentInfo) &&
+                    !boundPkgs.contains(it.packageName.lowercase())
+            }
             if (targets.isEmpty()) {
                 _snackbarMessages.tryEmit("所有已安装应用均已适配")
                 return@launch
@@ -412,7 +443,9 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
                         iconId = iconId,
                         componentInfo = app.componentInfo,
                         isDynamicCalendar = app.label.contains("日历") || app.packageName.contains("calendar"),
-                        matchConfidence = 1.0f
+                        matchConfidence = 1.0f,
+                        packageName = app.packageName,
+                        isActive = true
                     )
                 )
             }
@@ -473,13 +506,83 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun activateCandidateForApp(
+        app: AppEntryEntity,
+        icon: IconAssetEntity,
+        candidateRule: BindingRuleEntity?,
+        isDynamicCalendar: Boolean = false
+    ) {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            recordUndo("切换 ${app.label} 候选图标")
+            repository.activateCandidateForApp(pid, app, icon, candidateRule, isDynamicCalendar)
+            val packHint = candidateRule?.sourcePackName?.ifBlank { icon.sourcePackName }.orEmpty()
+            val suffix = if (packHint.isNotBlank()) "（来自 $packHint）" else ""
+            _snackbarMessages.tryEmit("已切换 ${app.label} 为 ${icon.displayName}$suffix")
+        }
+    }
+
+    fun deletePackGroup(packId: String) {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val pack = repository.getPackById(packId)
+            recordUndo("删除图标包分组 ${pack?.displayName.orEmpty()}")
+            val editingId = _editingIconId.value
+            if (editingId != null && icons.value.any { it.iconId == editingId && it.packId == packId }) {
+                _editingIconId.value = null
+            }
+            repository.deletePackGroup(pid, packId)
+            _snackbarMessages.tryEmit("已删除图标包分组「${pack?.displayName ?: packId}」及本地资源")
+        }
+    }
+
+    fun exportPackGroupArchive(packId: String) {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val pack = repository.getPackById(packId) ?: return@launch
+            val packIcons = repository.getIconsByPack(pid, packId)
+            if (packIcons.isEmpty()) {
+                _snackbarMessages.tryEmit("该图标包分组内暂无可导出的图标")
+                return@launch
+            }
+            val packBindings = repository.getBindingsByPack(pid, packId)
+            val zipFile = ProjectArchiveEngine.exportPackGroupArchive(
+                pack = pack,
+                icons = packIcons,
+                bindings = packBindings,
+                fileVault = repository.fileVault
+            )
+            _readyExportedPackFile.tryEmit(zipFile)
+            _snackbarMessages.tryEmit("已生成分组资源包：${zipFile.name}（${packIcons.size} 图 / ${packBindings.size} 条映射）")
+        }
+    }
+
     fun addCustomComponentRule(iconId: String, componentInfo: String, isDynamicCalendar: Boolean) {
         val pid = _activeProjectId.value ?: return
-        val normalized = if (componentInfo.startsWith("ComponentInfo{")) componentInfo
-        else "ComponentInfo{${componentInfo.trim()}}"
+        val trimmed = componentInfo.trim()
+        if (trimmed.isBlank()) return
+        val normalized = when {
+            trimmed.startsWith("ComponentInfo{") -> trimmed
+            trimmed.contains('/') -> "ComponentInfo{$trimmed}"
+            else -> {
+                val matched = apps.value.firstOrNull { it.packageName.equals(trimmed, ignoreCase = true) }
+                matched?.componentInfo ?: "ComponentInfo{$trimmed/$trimmed.MainActivity}"
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            recordUndo("添加匹配规则")
+            recordUndo("添加包名映射")
             repository.bindComponentToIcon(pid, iconId, normalized, isDynamicCalendar, 1.0f)
+            _snackbarMessages.tryEmit("已添加映射：$normalized")
+        }
+    }
+
+    fun renameIconAsset(iconId: String, displayName: String, resName: String) {
+        val icon = icons.value.firstOrNull { it.iconId == iconId } ?: return
+        val cleanDisplay = displayName.trim().ifBlank { icon.displayName }
+        val cleanRes = PreFlightSanitizer.sanitizeName(resName.ifBlank { cleanDisplay })
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.upsertIcons(listOf(icon.copy(displayName = cleanDisplay, sanitizedResName = cleanRes)))
+            _snackbarMessages.tryEmit("已更新资源名称：$cleanRes")
         }
     }
 
@@ -517,7 +620,7 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
     fun exportUnadaptedManifest() {
         val proj = activeProject.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            val bound = bindings.value.map { it.componentInfo }.toSet()
+            val bound = bindings.value.filter { it.isActive }.map { it.componentInfo }.toSet()
             val file = PackExportGenerators.exportUnadaptedManifest(proj, apps.value, bound, repository.fileVault)
             _readyShareFile.tryEmit(file to "text/xml")
             _snackbarMessages.tryEmit("已生成未适配清单：${file.name}")

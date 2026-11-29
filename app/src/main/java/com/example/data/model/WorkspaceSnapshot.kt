@@ -4,7 +4,11 @@ data class BindingSnapshot(
     val iconId: String,
     val componentInfo: String,
     val isDynamicCalendar: Boolean,
-    val matchConfidence: Float
+    val matchConfidence: Float,
+    val packageName: String = "",
+    val packId: String? = null,
+    val sourcePackName: String = "",
+    val isActive: Boolean = true
 )
 
 data class WorkspaceSnapshot(

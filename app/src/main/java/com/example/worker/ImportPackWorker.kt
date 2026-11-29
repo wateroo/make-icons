@@ -14,6 +14,8 @@ import androidx.work.workDataOf
 import com.example.R
 import com.example.data.repository.IconCraftRepository
 import com.example.engine.ProjectArchiveEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 
 class ImportPackWorker(
     appContext: Context,
@@ -30,27 +32,34 @@ class ImportPackWorker(
 
         val repo = IconCraftRepository(applicationContext)
         return try {
-            val (icons, bindings) = ProjectArchiveEngine.importExternalResourceFile(
+            val existingApps = repo.getApps(projectId)
+            val (activeComponents, activePackages) = repo.getActiveTargetKeys(projectId)
+
+            val result = ProjectArchiveEngine.importExternalResourceFile(
                 context = applicationContext,
                 projectId = projectId,
                 uri = uri,
                 displayFileName = fileName,
                 fileVault = repo.fileVault,
+                existingApps = existingApps,
+                activeComponents = activeComponents,
+                activePackages = activePackages,
+                onChunkReady = { chunkIcons, chunkBindings ->
+                    runBlocking(Dispatchers.IO) {
+                        repo.insertImportChunk(chunkIcons, chunkBindings)
+                    }
+                },
                 onProgress = { pct, msg ->
                     setProgressAsync(workDataOf(KEY_PROGRESS to pct, KEY_MESSAGE to msg))
                 }
             )
-            if (icons.isNotEmpty()) {
-                repo.upsertIcons(icons)
-            }
-            if (bindings.isNotEmpty()) {
-                repo.upsertBindings(bindings)
-            }
+            repo.upsertPack(result.pack)
             Result.success(
                 workDataOf(
-                    KEY_IMPORTED_ICONS to icons.size,
-                    KEY_IMPORTED_BINDINGS to bindings.size,
-                    KEY_MESSAGE to "成功导入 ${icons.size} 个图标，${bindings.size} 条匹配规则"
+                    KEY_IMPORTED_ICONS to result.icons.size,
+                    KEY_IMPORTED_BINDINGS to result.bindings.size,
+                    KEY_PACK_ID to result.pack.packId,
+                    KEY_MESSAGE to "已分组保存「${result.pack.displayName}」：${result.icons.size} 个图标，${result.bindings.size} 条包名映射"
                 )
             )
         } catch (e: Exception) {
@@ -64,7 +73,7 @@ class ImportPackWorker(
         val channelId = ensureChannel(applicationContext)
         val notification = NotificationCompat.Builder(applicationContext, channelId)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("IconCraft 资源导入")
+            .setContentTitle("图标工坊 资源导入")
             .setContentText(text)
             .setOngoing(true)
             .setProgress(100, progress, progress == 0)
@@ -84,6 +93,7 @@ class ImportPackWorker(
         const val KEY_MESSAGE = "message"
         const val KEY_IMPORTED_ICONS = "imported_icons"
         const val KEY_IMPORTED_BINDINGS = "imported_bindings"
+        const val KEY_PACK_ID = "pack_id"
         private const val NOTIF_ID = 4001
         private const val CHANNEL_ID = "iconcraft_worker_channel"
 
@@ -94,7 +104,7 @@ class ImportPackWorker(
                     nm.createNotificationChannel(
                         NotificationChannel(
                             CHANNEL_ID,
-                            "IconCraft 后台构建与导入",
+                            "图标工坊 后台构建与导入",
                             NotificationManager.IMPORTANCE_LOW
                         )
                     )

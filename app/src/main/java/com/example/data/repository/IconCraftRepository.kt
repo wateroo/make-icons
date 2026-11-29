@@ -12,6 +12,7 @@ import com.example.data.local.FileVault
 import com.example.data.local.IconAssetEntity
 import com.example.data.local.IconCraftDao
 import com.example.data.local.IconCraftDatabase
+import com.example.data.local.IconPackEntity
 import com.example.data.local.ProjectEntity
 import com.example.data.model.BindingSnapshot
 import com.example.data.model.CraftPresets
@@ -34,6 +35,8 @@ class IconCraftRepository(
 
     fun observeApps(projectId: String): Flow<List<AppEntryEntity>> = dao.observeApps(projectId)
 
+    fun observePacks(projectId: String): Flow<List<IconPackEntity>> = dao.observePacks(projectId)
+
     fun observeIcons(projectId: String): Flow<List<IconAssetEntity>> = dao.observeIcons(projectId)
 
     fun observeBindings(projectId: String): Flow<List<BindingRuleEntity>> = dao.observeBindings(projectId)
@@ -42,9 +45,19 @@ class IconCraftRepository(
 
     suspend fun getApps(projectId: String): List<AppEntryEntity> = dao.getApps(projectId)
 
+    suspend fun getPacks(projectId: String): List<IconPackEntity> = dao.getPacks(projectId)
+
+    suspend fun getPackById(packId: String): IconPackEntity? = dao.getPackById(packId)
+
     suspend fun getIcons(projectId: String): List<IconAssetEntity> = dao.getIcons(projectId)
 
+    suspend fun getIconsByPack(projectId: String, packId: String): List<IconAssetEntity> =
+        dao.getIconsByPack(projectId, packId)
+
     suspend fun getBindings(projectId: String): List<BindingRuleEntity> = dao.getBindings(projectId)
+
+    suspend fun getBindingsByPack(projectId: String, packId: String): List<BindingRuleEntity> =
+        dao.getBindingsByPack(projectId, packId)
 
     suspend fun ensureInitialProject(): ProjectEntity = withContext(Dispatchers.IO) {
         val existing = dao.getLatestProject()
@@ -230,23 +243,48 @@ class IconCraftRepository(
                 dao.upsertApps(srcApps.map { it.copy(appId = UUID.randomUUID().toString(), projectId = newId) })
             }
 
+            val srcPacks = dao.getPacks(sourceProjectId)
+            val packIdMap = mutableMapOf<String, String>()
+            val packSlugMap = mutableMapOf<String, String>()
+            val clonedPacks = srcPacks.map { pack ->
+                val newPackId = UUID.randomUUID().toString()
+                packIdMap[pack.packId] = newPackId
+                packSlugMap[pack.packId] = pack.sanitizedFolderName
+                val newDir = fileVault.packDir(newId, pack.sanitizedFolderName)
+                pack.copy(
+                    packId = newPackId,
+                    projectId = newId,
+                    localDirPath = newDir.absolutePath
+                )
+            }
+            if (clonedPacks.isNotEmpty()) dao.upsertPacks(clonedPacks)
+
             val iconIdMap = mutableMapOf<String, String>()
             val srcIcons = dao.getIcons(sourceProjectId)
             val clonedIcons = srcIcons.map { icon ->
                 val newIconId = UUID.randomUUID().toString()
                 iconIdMap[icon.iconId] = newIconId
+                val newPackId = icon.packId?.let { packIdMap[it] }
+                val packSlug = icon.packId?.let { packSlugMap[it] }
                 val bmp = fileVault.loadBitmap(icon.originalFilePath)
                 if (bmp != null) {
-                    val (newIconFile, newThumbFile) = fileVault.saveNormalizedIconAndThumb(newId, newIconId, bmp)
+                    val (newIconFile, newThumbFile) = fileVault.saveNormalizedIconAndThumb(
+                        projectId = newId,
+                        iconId = newIconId,
+                        bitmap512 = bmp,
+                        packFolderSlug = packSlug,
+                        preferredFileName = if (packSlug != null) icon.sanitizedResName else null
+                    )
                     bmp.recycle()
                     icon.copy(
                         iconId = newIconId,
                         projectId = newId,
+                        packId = newPackId,
                         originalFilePath = newIconFile.absolutePath,
                         thumbCacheKey = newThumbFile.absolutePath
                     )
                 } else {
-                    icon.copy(iconId = newIconId, projectId = newId)
+                    icon.copy(iconId = newIconId, projectId = newId, packId = newPackId)
                 }
             }
             if (clonedIcons.isNotEmpty()) dao.upsertIcons(clonedIcons)
@@ -257,7 +295,8 @@ class IconCraftRepository(
                 rule.copy(
                     ruleId = UUID.randomUUID().toString(),
                     projectId = newId,
-                    iconId = mappedIcon
+                    iconId = mappedIcon,
+                    packId = rule.packId?.let { packIdMap[it] }
                 )
             }
             if (clonedBindings.isNotEmpty()) dao.upsertBindings(clonedBindings)
@@ -296,6 +335,39 @@ class IconCraftRepository(
         )
     }
 
+    suspend fun upsertPack(pack: IconPackEntity) {
+        dao.upsertPack(pack)
+    }
+
+    suspend fun upsertPacks(packs: List<IconPackEntity>) {
+        if (packs.isNotEmpty()) dao.upsertPacks(packs)
+    }
+
+    suspend fun deletePackGroup(projectId: String, packId: String) = withContext(Dispatchers.IO) {
+        val pack = dao.getPackById(packId)
+        val packIcons = dao.getIconsByPack(projectId, packId)
+        dao.deleteBindingsByPackId(projectId, packId)
+        if (packIcons.isNotEmpty()) {
+            dao.deleteBindingsByIconIds(projectId, packIcons.map { it.iconId })
+            dao.deleteIconsByPackId(projectId, packId)
+            packIcons.forEach { fileVault.deleteIconFiles(projectId, it.iconId, it.originalFilePath) }
+        }
+        dao.deletePackById(packId)
+        if (pack != null) {
+            fileVault.deletePackDir(pack.localDirPath)
+        }
+    }
+
+    suspend fun getActiveTargetKeys(projectId: String): Pair<MutableSet<String>, MutableSet<String>> {
+        val activeComponents = dao.getActiveComponents(projectId).toMutableSet()
+        val activePackages = dao.getActivePackages(projectId).map { it.lowercase() }.toMutableSet()
+        return activeComponents to activePackages
+    }
+
+    suspend fun insertImportChunk(icons: List<IconAssetEntity>, bindings: List<BindingRuleEntity>) {
+        dao.insertImportChunk(icons, bindings)
+    }
+
     suspend fun upsertIcons(icons: List<IconAssetEntity>) {
         if (icons.isNotEmpty()) dao.upsertIcons(icons)
     }
@@ -306,9 +378,10 @@ class IconCraftRepository(
 
     suspend fun deleteIcons(projectId: String, iconIds: List<String>) {
         if (iconIds.isEmpty()) return
+        val existing = iconIds.mapNotNull { dao.getIconById(it) }
         dao.deleteBindingsByIconIds(projectId, iconIds)
         dao.deleteIconsByIds(iconIds)
-        iconIds.forEach { fileVault.deleteIconFiles(projectId, it) }
+        existing.forEach { fileVault.deleteIconFiles(projectId, it.iconId, it.originalFilePath) }
     }
 
     suspend fun bindComponentToIcon(
@@ -316,18 +389,69 @@ class IconCraftRepository(
         iconId: String,
         componentInfo: String,
         isDynamicCalendar: Boolean = false,
-        confidence: Float = 1.0f
+        confidence: Float = 1.0f,
+        packId: String? = null,
+        sourcePackName: String = ""
     ) {
-        dao.upsertBinding(
-            BindingRuleEntity(
+        val pkg = BindingRuleEntity.extractPackageName(componentInfo)
+        val icon = dao.getIconById(iconId)
+        val rule = BindingRuleEntity(
+            ruleId = UUID.randomUUID().toString(),
+            projectId = projectId,
+            iconId = iconId,
+            componentInfo = componentInfo,
+            isDynamicCalendar = isDynamicCalendar,
+            matchConfidence = confidence,
+            packageName = pkg,
+            packId = packId ?: icon?.packId,
+            sourcePackName = sourcePackName.ifBlank { icon?.sourcePackName.orEmpty() },
+            isActive = true
+        )
+        dao.activateBindingExclusive(
+            projectId = projectId,
+            targetComponentInfo = componentInfo,
+            targetPackageName = pkg,
+            bindingToUpsert = rule,
+            existingRuleIdToActivate = null
+        )
+    }
+
+    suspend fun activateCandidateForApp(
+        projectId: String,
+        app: AppEntryEntity,
+        icon: IconAssetEntity,
+        candidateRule: BindingRuleEntity?,
+        isDynamicCalendar: Boolean = false
+    ) {
+        if (candidateRule != null && candidateRule.componentInfo == app.componentInfo) {
+            dao.activateBindingExclusive(
+                projectId = projectId,
+                targetComponentInfo = app.componentInfo,
+                targetPackageName = app.packageName,
+                bindingToUpsert = null,
+                existingRuleIdToActivate = candidateRule.ruleId
+            )
+        } else {
+            val newRule = BindingRuleEntity(
                 ruleId = UUID.randomUUID().toString(),
                 projectId = projectId,
-                iconId = iconId,
-                componentInfo = componentInfo,
-                isDynamicCalendar = isDynamicCalendar,
-                matchConfidence = confidence
+                iconId = icon.iconId,
+                componentInfo = app.componentInfo,
+                isDynamicCalendar = isDynamicCalendar || (candidateRule?.isDynamicCalendar == true),
+                matchConfidence = candidateRule?.matchConfidence ?: 1.0f,
+                packageName = app.packageName,
+                packId = icon.packId ?: candidateRule?.packId,
+                sourcePackName = icon.sourcePackName.ifBlank { candidateRule?.sourcePackName.orEmpty() },
+                isActive = true
             )
-        )
+            dao.activateBindingExclusive(
+                projectId = projectId,
+                targetComponentInfo = app.componentInfo,
+                targetPackageName = app.packageName,
+                bindingToUpsert = newRule,
+                existingRuleIdToActivate = null
+            )
+        }
     }
 
     suspend fun upsertBindings(bindings: List<BindingRuleEntity>) {
@@ -355,7 +479,11 @@ class IconCraftRepository(
                     iconId = it.iconId,
                     componentInfo = it.componentInfo,
                     isDynamicCalendar = it.isDynamicCalendar,
-                    matchConfidence = it.matchConfidence
+                    matchConfidence = it.matchConfidence,
+                    packageName = it.packageName,
+                    packId = it.packId,
+                    sourcePackName = it.sourcePackName,
+                    isActive = it.isActive
                 )
             }
         )
@@ -386,7 +514,11 @@ class IconCraftRepository(
                 iconId = b.iconId,
                 componentInfo = b.componentInfo,
                 isDynamicCalendar = b.isDynamicCalendar,
-                matchConfidence = b.matchConfidence
+                matchConfidence = b.matchConfidence,
+                packageName = b.packageName.ifBlank { BindingRuleEntity.extractPackageName(b.componentInfo) },
+                packId = b.packId,
+                sourcePackName = b.sourcePackName,
+                isActive = b.isActive
             )
         }
         dao.replaceBindingsForProject(projectId, restoredBindings)

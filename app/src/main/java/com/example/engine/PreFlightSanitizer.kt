@@ -59,7 +59,7 @@ object PreFlightSanitizer {
         val seenComponents = HashSet<String>()
         var duplicateRulesRemoved = 0
         val cleanBindings = mutableListOf<BindingRuleEntity>()
-        for (rule in bindings) {
+        for (rule in bindings.filter { it.isActive }) {
             if (!iconSafeMap.containsKey(rule.iconId)) continue
             if (seenComponents.add(rule.componentInfo)) {
                 cleanBindings.add(rule)

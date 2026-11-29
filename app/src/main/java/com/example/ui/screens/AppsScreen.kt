@@ -67,6 +67,11 @@ enum class AppFilterTab(val label: String) {
     FUTURE("未来应用")
 }
 
+private data class ResolvedAppMapping(
+    val activeRule: BindingRuleEntity?,
+    val candidateRules: List<BindingRuleEntity>
+)
+
 @Composable
 fun AppsScreen(
     apps: List<AppEntryEntity>,
@@ -81,6 +86,7 @@ fun AppsScreen(
     onImportExternalManifest: () -> Unit,
     onExportUnadaptedManifest: () -> Unit,
     onBindAppToIcon: (AppEntryEntity, IconAssetEntity, Boolean) -> Unit,
+    onActivateCandidate: (AppEntryEntity, IconAssetEntity, BindingRuleEntity?, Boolean) -> Unit,
     onRedrawSingleApp: (AppEntryEntity) -> Unit,
     onAddCustomRule: (iconId: String, componentInfo: String, isCalendar: Boolean) -> Unit,
     onRemoveRule: (ruleId: String) -> Unit
@@ -90,17 +96,38 @@ fun AppsScreen(
     var quickBindApp by remember { mutableStateOf<AppEntryEntity?>(null) }
     var showFutureAppDialog by remember { mutableStateOf(false) }
 
-    val bindingMap = remember(bindings) { bindings.associateBy { it.componentInfo } }
     val iconMap = remember(icons) { icons.associateBy { it.iconId } }
+    val rulesByComponent = remember(bindings) { bindings.groupBy { it.componentInfo } }
+    val rulesByPackage = remember(bindings) {
+        bindings.groupBy {
+            it.packageName.ifBlank { BindingRuleEntity.extractPackageName(it.componentInfo) }.lowercase()
+        }
+    }
 
-    val adaptedCount = remember(apps, bindingMap) {
-        apps.count { bindingMap.containsKey(it.componentInfo) }
+    val resolvedMappings = remember(apps, rulesByComponent, rulesByPackage, iconMap) {
+        apps.associate { app ->
+            val exact = rulesByComponent[app.componentInfo].orEmpty().filter { iconMap.containsKey(it.iconId) }
+            val byPkg = rulesByPackage[app.packageName.lowercase()].orEmpty().filter { iconMap.containsKey(it.iconId) }
+            val active = exact.firstOrNull { it.isActive } ?: byPkg.firstOrNull { it.isActive }
+            val candidates = (exact + byPkg)
+                .distinctBy { it.iconId }
+                .sortedWith(
+                    compareByDescending<BindingRuleEntity> { it.isActive }
+                        .thenByDescending { it.componentInfo == app.componentInfo }
+                        .thenByDescending { it.matchConfidence }
+                )
+            app.appId to ResolvedAppMapping(active, candidates)
+        }
+    }
+
+    val adaptedCount = remember(apps, resolvedMappings) {
+        apps.count { resolvedMappings[it.appId]?.activeRule != null }
     }
     val cloneCount = remember(apps) { apps.count { it.sourceType == "CLONE" } }
 
-    val filteredApps = remember(apps, searchQuery, selectedFilter, bindingMap) {
+    val filteredApps = remember(apps, searchQuery, selectedFilter, resolvedMappings) {
         apps.filter { app ->
-            val isAdapted = bindingMap.containsKey(app.componentInfo)
+            val isAdapted = resolvedMappings[app.appId]?.activeRule != null
             val matchesTab = when (selectedFilter) {
                 AppFilterTab.ALL -> true
                 AppFilterTab.UNADAPTED -> !isAdapted
@@ -259,11 +286,15 @@ fun AppsScreen(
                 modifier = Modifier.fillMaxSize()
             ) {
                 items(filteredApps, key = { it.appId }) { app ->
-                    val rule = bindingMap[app.componentInfo]
-                    val boundIcon = rule?.let { iconMap[it.iconId] }
+                    val resolved = resolvedMappings[app.appId]
+                    val activeRule = resolved?.activeRule
+                    val boundIcon = activeRule?.let { iconMap[it.iconId] }
+                    val candidateCount = resolved?.candidateRules?.size ?: 0
                     AppRowCard(
                         app = app,
                         boundIcon = boundIcon,
+                        activeRule = activeRule,
+                        candidateCount = candidateCount,
                         globalRecipe = globalRecipe,
                         onClick = { quickBindApp = app }
                     )
@@ -274,12 +305,16 @@ fun AppsScreen(
 
     val targetApp = quickBindApp
     if (targetApp != null) {
+        val candidateRules = resolvedMappings[targetApp.appId]?.candidateRules.orEmpty()
         QuickBindBottomSheet(
             app = targetApp,
             icons = icons,
             bindings = bindings,
+            candidateRules = candidateRules,
+            activeRule = resolvedMappings[targetApp.appId]?.activeRule,
             globalRecipe = globalRecipe,
             onBindIcon = { icon, isCal -> onBindAppToIcon(targetApp, icon, isCal) },
+            onActivateCandidate = { icon, rule, isCal -> onActivateCandidate(targetApp, icon, rule, isCal) },
             onRedrawNative = { onRedrawSingleApp(targetApp) },
             onAddCustomRule = onAddCustomRule,
             onRemoveRule = onRemoveRule,
@@ -339,6 +374,8 @@ fun AppsScreen(
 private fun AppRowCard(
     app: AppEntryEntity,
     boundIcon: IconAssetEntity?,
+    activeRule: BindingRuleEntity?,
+    candidateCount: Int,
     globalRecipe: CraftRecipe,
     onClick: () -> Unit
 ) {
@@ -407,6 +444,13 @@ private fun AppRowCard(
                     } else if (app.sourceType == "FUTURE") {
                         TagPill("未来", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer)
                     }
+                    if (candidateCount > 0) {
+                        TagPill(
+                            text = "含 $candidateCount 个候选",
+                            bg = MaterialTheme.colorScheme.tertiaryContainer,
+                            fg = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                    }
                 }
                 Text(
                     text = app.packageName,
@@ -416,10 +460,24 @@ private fun AppRowCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 if (boundIcon != null) {
+                    val sourceName = activeRule?.sourcePackName?.ifBlank { boundIcon.sourcePackName }.orEmpty()
+                    val boundText = if (sourceName.isNotBlank()) {
+                        "已绑定 → ${boundIcon.sanitizedResName} · 来自 $sourceName"
+                    } else {
+                        "已绑定 → ${boundIcon.sanitizedResName}"
+                    }
                     Text(
-                        text = "已绑定 → ${boundIcon.sanitizedResName}",
+                        text = boundText,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else if (candidateCount > 0) {
+                    Text(
+                        text = "已有 $candidateCount 个映射候选，点击挑选启用",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -437,7 +495,7 @@ private fun AppRowCard(
                 )
             } else {
                 Text(
-                    text = "快绑",
+                    text = if (candidateCount > 0) "选图" else "快绑",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier

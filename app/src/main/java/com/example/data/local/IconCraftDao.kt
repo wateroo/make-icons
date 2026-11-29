@@ -47,12 +47,34 @@ interface IconCraftDao {
     @Query("DELETE FROM app_entries WHERE appId = :appId")
     suspend fun deleteApp(appId: String)
 
+    // Packs
+    @Query("SELECT * FROM icon_packs WHERE projectId = :projectId ORDER BY createdAt DESC")
+    fun observePacks(projectId: String): Flow<List<IconPackEntity>>
+
+    @Query("SELECT * FROM icon_packs WHERE projectId = :projectId ORDER BY createdAt DESC")
+    suspend fun getPacks(projectId: String): List<IconPackEntity>
+
+    @Query("SELECT * FROM icon_packs WHERE packId = :packId LIMIT 1")
+    suspend fun getPackById(packId: String): IconPackEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPack(pack: IconPackEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPacks(packs: List<IconPackEntity>)
+
+    @Query("DELETE FROM icon_packs WHERE packId = :packId")
+    suspend fun deletePackById(packId: String)
+
     // Icons
     @Query("SELECT * FROM icon_assets WHERE projectId = :projectId ORDER BY createdAt DESC")
     fun observeIcons(projectId: String): Flow<List<IconAssetEntity>>
 
     @Query("SELECT * FROM icon_assets WHERE projectId = :projectId ORDER BY createdAt DESC")
     suspend fun getIcons(projectId: String): List<IconAssetEntity>
+
+    @Query("SELECT * FROM icon_assets WHERE projectId = :projectId AND packId = :packId")
+    suspend fun getIconsByPack(projectId: String, packId: String): List<IconAssetEntity>
 
     @Query("SELECT * FROM icon_assets WHERE iconId = :iconId LIMIT 1")
     suspend fun getIconById(iconId: String): IconAssetEntity?
@@ -66,15 +88,27 @@ interface IconCraftDao {
     @Query("DELETE FROM icon_assets WHERE iconId IN (:iconIds)")
     suspend fun deleteIconsByIds(iconIds: List<String>)
 
+    @Query("DELETE FROM icon_assets WHERE projectId = :projectId AND packId = :packId")
+    suspend fun deleteIconsByPackId(projectId: String, packId: String)
+
     @Query("UPDATE icon_assets SET hasCustomOverride = :hasOverride, overrideRecipeJson = :recipeJson WHERE iconId IN (:iconIds)")
     suspend fun updateIconOverrides(iconIds: List<String>, hasOverride: Boolean, recipeJson: String?)
 
     // Bindings
-    @Query("SELECT * FROM binding_rules WHERE projectId = :projectId ORDER BY createdAt DESC")
+    @Query("SELECT * FROM binding_rules WHERE projectId = :projectId ORDER BY isActive DESC, createdAt DESC")
     fun observeBindings(projectId: String): Flow<List<BindingRuleEntity>>
 
-    @Query("SELECT * FROM binding_rules WHERE projectId = :projectId ORDER BY createdAt DESC")
+    @Query("SELECT * FROM binding_rules WHERE projectId = :projectId ORDER BY isActive DESC, createdAt DESC")
     suspend fun getBindings(projectId: String): List<BindingRuleEntity>
+
+    @Query("SELECT * FROM binding_rules WHERE projectId = :projectId AND packId = :packId")
+    suspend fun getBindingsByPack(projectId: String, packId: String): List<BindingRuleEntity>
+
+    @Query("SELECT componentInfo FROM binding_rules WHERE projectId = :projectId AND isActive = 1")
+    suspend fun getActiveComponents(projectId: String): List<String>
+
+    @Query("SELECT packageName FROM binding_rules WHERE projectId = :projectId AND isActive = 1 AND packageName != ''")
+    suspend fun getActivePackages(projectId: String): List<String>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertBinding(binding: BindingRuleEntity)
@@ -82,14 +116,49 @@ interface IconCraftDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertBindings(bindings: List<BindingRuleEntity>)
 
+    @Query("UPDATE binding_rules SET isActive = 0 WHERE projectId = :projectId AND (componentInfo = :componentInfo OR (:packageName != '' AND packageName = :packageName))")
+    suspend fun deactivateRulesForTarget(projectId: String, componentInfo: String, packageName: String)
+
+    @Query("UPDATE binding_rules SET isActive = 1 WHERE ruleId = :ruleId")
+    suspend fun activateRuleById(ruleId: String)
+
     @Query("DELETE FROM binding_rules WHERE ruleId = :ruleId")
     suspend fun deleteBindingById(ruleId: String)
 
     @Query("DELETE FROM binding_rules WHERE projectId = :projectId AND iconId IN (:iconIds)")
     suspend fun deleteBindingsByIconIds(projectId: String, iconIds: List<String>)
 
+    @Query("DELETE FROM binding_rules WHERE projectId = :projectId AND packId = :packId")
+    suspend fun deleteBindingsByPackId(projectId: String, packId: String)
+
     @Query("DELETE FROM binding_rules WHERE projectId = :projectId")
     suspend fun clearBindingsForProject(projectId: String)
+
+    @Transaction
+    suspend fun insertImportChunk(
+        icons: List<IconAssetEntity>,
+        bindings: List<BindingRuleEntity>
+    ) {
+        if (icons.isNotEmpty()) upsertIcons(icons)
+        if (bindings.isNotEmpty()) upsertBindings(bindings)
+    }
+
+    @Transaction
+    suspend fun activateBindingExclusive(
+        projectId: String,
+        targetComponentInfo: String,
+        targetPackageName: String,
+        bindingToUpsert: BindingRuleEntity?,
+        existingRuleIdToActivate: String?
+    ) {
+        deactivateRulesForTarget(projectId, targetComponentInfo, targetPackageName)
+        if (existingRuleIdToActivate != null) {
+            activateRuleById(existingRuleIdToActivate)
+        }
+        if (bindingToUpsert != null) {
+            upsertBinding(bindingToUpsert.copy(isActive = true))
+        }
+    }
 
     @Transaction
     suspend fun replaceBindingsForProject(projectId: String, newBindings: List<BindingRuleEntity>) {

@@ -22,11 +22,14 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.Collections
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -37,6 +40,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -67,6 +71,7 @@ import com.example.ui.components.TopWorkspaceBar
 import com.example.ui.screens.AppsScreen
 import com.example.ui.screens.ExportCenterScreen
 import com.example.ui.screens.IconEditorScreen
+import com.example.ui.screens.ResourceManagerScreen
 import com.example.ui.theme.IconCraftTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -80,6 +85,7 @@ enum class StudioTab(
     val unselectedIcon: ImageVector
 ) {
     SCAN_APPS("scan_apps", "扫描应用", Icons.Filled.Apps, Icons.Outlined.Apps),
+    RESOURCE_MANAGER("resource_manager", "资源管理", Icons.Filled.Collections, Icons.Outlined.Collections),
     ICON_EDITOR("icon_editor", "图标编辑", Icons.Filled.Tune, Icons.Outlined.Tune),
     EXPORT_CENTER("export_center", "导出中心", Icons.Filled.FileDownload, Icons.Outlined.FileDownload)
 }
@@ -107,6 +113,7 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
     val projects by viewModel.projects.collectAsStateWithLifecycle()
     val activeProject by viewModel.activeProject.collectAsStateWithLifecycle()
     val apps by viewModel.apps.collectAsStateWithLifecycle()
+    val packs by viewModel.packs.collectAsStateWithLifecycle()
     val icons by viewModel.icons.collectAsStateWithLifecycle()
     val bindings by viewModel.bindings.collectAsStateWithLifecycle()
     val undoRedoFlags by viewModel.undoRedoUi.collectAsStateWithLifecycle()
@@ -118,6 +125,7 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
 
     val isDark = preferences.darkThemeOverride ?: isSystemInDarkTheme()
     var pendingSaveFile by remember { mutableStateOf<File?>(null) }
+    var exportedPackDialogFile by remember { mutableStateOf<File?>(null) }
 
     fun navigateToTab(route: String) {
         navController.navigate(route) {
@@ -212,6 +220,12 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
     LaunchedEffect(Unit) {
         viewModel.readyShareFile.collect { (file, mime) ->
             shareFile(file, mime)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.readyExportedPackFile.collect { file ->
+            exportedPackDialogFile = file
         }
     }
 
@@ -340,9 +354,58 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
                                 },
                                 onExportUnadaptedManifest = viewModel::exportUnadaptedManifest,
                                 onBindAppToIcon = viewModel::bindAppToIcon,
+                                onActivateCandidate = viewModel::activateCandidateForApp,
                                 onRedrawSingleApp = viewModel::redrawSingleAppAndBind,
                                 onAddCustomRule = viewModel::addCustomComponentRule,
                                 onRemoveRule = viewModel::removeBindingRule
+                            )
+                        }
+
+                        composable(StudioTab.RESOURCE_MANAGER.route) {
+                            ResourceManagerScreen(
+                                apps = apps,
+                                packs = packs,
+                                icons = icons,
+                                bindings = bindings,
+                                globalRecipe = globalRecipe,
+                                importState = importState,
+                                onPickPackArchive = {
+                                    importIconsLauncher.launch(
+                                        arrayOf(
+                                            "application/vnd.android.package-archive",
+                                            "application/zip",
+                                            "*/*"
+                                        )
+                                    )
+                                },
+                                onPickSingleImage = {
+                                    importIconsLauncher.launch(
+                                        arrayOf(
+                                            "image/png",
+                                            "image/webp",
+                                            "image/svg+xml",
+                                            "image/*",
+                                            "*/*"
+                                        )
+                                    )
+                                },
+                                onExportPackGroup = viewModel::exportPackGroupArchive,
+                                onDeletePackGroup = viewModel::deletePackGroup,
+                                onFindDuplicates = viewModel::findDuplicateClusters,
+                                onMergeDuplicateCluster = viewModel::mergeDuplicateCluster,
+                                onMergeAllDuplicates = viewModel::mergeAllDuplicates,
+                                onRenameAsset = viewModel::renameIconAsset,
+                                onAddPackageMapping = viewModel::addCustomComponentRule,
+                                onBindApp = viewModel::bindAppToIcon,
+                                onRemoveRule = viewModel::removeBindingRule,
+                                onGoToCropEditor = { iconId ->
+                                    viewModel.setEditingIconId(iconId)
+                                    navigateToTab(StudioTab.ICON_EDITOR.route)
+                                },
+                                onBatchApplyOverride = viewModel::batchApplyRecipeOverride,
+                                onBatchResetGlobal = viewModel::batchResetToGlobalRecipe,
+                                onBatchUnbind = viewModel::batchUnbindIcons,
+                                onBatchDelete = viewModel::batchDeleteIcons
                             )
                         }
 
@@ -418,6 +481,38 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
                         }
                     }
                 }
+            }
+
+            val exportedFile = exportedPackDialogFile
+            if (exportedFile != null) {
+                AlertDialog(
+                    onDismissRequest = { exportedPackDialogFile = null },
+                    title = { Text("图标包分组导出成功") },
+                    text = {
+                        Text("已生成独立资源包：${exportedFile.name}\n压缩包内包含所有归一化图标与 appfilter.xml、mapping.json 映射文件。")
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                pendingSaveFile = exportedFile
+                                saveExportLauncher.launch(exportedFile.name)
+                                exportedPackDialogFile = null
+                            }
+                        ) {
+                            Text("保存至设备")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = {
+                                shareFile(exportedFile, "application/zip")
+                                exportedPackDialogFile = null
+                            }
+                        ) {
+                            Text("立即分享")
+                        }
+                    }
+                )
             }
         }
     }

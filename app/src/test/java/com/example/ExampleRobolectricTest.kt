@@ -15,6 +15,7 @@ import com.example.data.model.ExportFormat
 import com.example.engine.CraftRenderEngine
 import com.example.engine.ExternalApkResourceResolver
 import com.example.engine.PreFlightSanitizer
+import com.example.engine.ProjectArchiveEngine
 import com.example.engine.SmartMatcherEngine
 import com.example.engine.StreamingApkPackager
 import org.junit.Assert.assertEquals
@@ -26,7 +27,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -198,5 +204,223 @@ class ExampleRobolectricTest {
         assertTrue(fullReport.canExportZip)
         assertTrue(fullReport.canExportFlyme)
         assertNull(fullReport.blockReasonFor(ExportFormat.FLYME_MTZ))
+    }
+
+    @Test
+    fun `importing external zip and apk preserves appfilter and package-named mappings`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val fileVault = FileVault(context)
+
+        val pngBytes = ByteArrayOutputStream().use { out ->
+            val b = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.MAGENTA) }
+            b.compress(Bitmap.CompressFormat.PNG, 100, out)
+            b.recycle()
+            out.toByteArray()
+        }
+
+        // 1. External ZIP with reversed attribute order appfilter.xml + Flyme package-named icon
+        val extZip = File(fileVault.tempBuildDir(), "external_pack_test.zip")
+        ZipOutputStream(FileOutputStream(extZip)).use { zos ->
+            val appfilter = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <resources>
+                    <item drawable="@drawable/ic_qq" component="ComponentInfo{com.tencent.mobileqq/.activity.SplashActivity}" />
+                </resources>
+            """.trimIndent()
+            zos.putNextEntry(ZipEntry("assets/appfilter.xml"))
+            zos.write(appfilter.toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("res/drawable-xxhdpi/ic_qq.png"))
+            zos.write(pngBytes)
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("icons/com.eg.android.AlipayGphone.png"))
+            zos.write(pngBytes)
+            zos.closeEntry()
+        }
+
+        val alipayInstalled = AppEntryEntity(
+            appId = "a_alipay",
+            projectId = "p_imp",
+            label = "支付宝",
+            packageName = "com.eg.android.AlipayGphone",
+            activityName = ".AlipayLogin"
+        )
+        val zipResult = ProjectArchiveEngine.importExternalArchiveFile(
+            archiveFile = extZip,
+            projectId = "p_imp",
+            isApkHint = false,
+            fileVault = fileVault,
+            existingApps = listOf(alipayInstalled),
+            packDisplayName = "MyCoolPack_v1.zip"
+        ) { _, _ -> }
+        extZip.delete()
+
+        assertEquals("MyCoolPack_v1.zip", zipResult.pack.displayName)
+        assertEquals(2, zipResult.icons.size)
+        assertEquals(2, zipResult.bindings.size)
+        assertTrue(zipResult.bindings.any { it.componentInfo == "ComponentInfo{com.tencent.mobileqq/.activity.SplashActivity}" && it.isActive })
+        assertTrue(zipResult.bindings.any { it.componentInfo == "ComponentInfo{com.eg.android.AlipayGphone/.AlipayLogin}" && it.isActive })
+
+        val localPackDir = File(zipResult.pack.localDirPath)
+        assertTrue(File(localPackDir, "appfilter.xml").exists())
+        assertTrue(File(localPackDir, "mapping.json").exists())
+        assertTrue(File(localPackDir, "pack_meta.json").exists())
+
+        // Verify per-pack standalone ZIP export
+        val exportedPackZip = ProjectArchiveEngine.exportPackGroupArchive(
+            pack = zipResult.pack,
+            icons = zipResult.icons,
+            bindings = zipResult.bindings,
+            fileVault = fileVault
+        )
+        assertTrue(exportedPackZip.exists())
+        ZipFile(exportedPackZip).use { zf ->
+            assertNotNull(zf.getEntry("appfilter.xml"))
+            assertNotNull(zf.getEntry("mapping.json"))
+            assertNotNull(zf.getEntry("pack_meta.json"))
+        }
+
+        // 2. Round-trip an APK built by StreamingApkPackager containing binary res/xml/appfilter.xml
+        val project = ProjectEntity(
+            projectId = "p_apk2",
+            name = "RoundTrip",
+            packageName = "com.iconcraft.pack.rt",
+            versionCode = 1,
+            versionName = "1.0",
+            author = "Tester",
+            exportResolutionPx = 192,
+            globalCraftRecipeJson = CraftPresets.FLYME_ALIVE.toJson()
+        )
+        val fg = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.GREEN) }
+        val (iconFile, thumbFile) = fileVault.saveNormalizedIconAndThumb("p_apk2", "ic_1", fg)
+        fg.recycle()
+        val ic = IconAssetEntity("ic_1", "p_apk2", "ic_bilibili", "B站", iconFile.absolutePath, thumbFile.absolutePath, "s1", 0L, 128, 128)
+        val rule = BindingRuleEntity("r1", "p_apk2", "ic_1", "ComponentInfo{tv.danmaku.bili/.MainActivityV2}")
+        val plan = PreFlightSanitizer.buildPlan(project, listOf(ic), listOf(rule))
+        val (apkFile, _) = StreamingApkPackager.buildSignedApk(project, plan, fileVault) { _, _ -> }
+
+        val apkResult = ProjectArchiveEngine.importExternalArchiveFile(
+            archiveFile = apkFile,
+            projectId = "p_imp2",
+            isApkHint = true,
+            fileVault = fileVault,
+            existingApps = emptyList(),
+            packDisplayName = "BiliTheme.apk"
+        ) { _, _ -> }
+
+        assertEquals("APK", apkResult.pack.sourceType)
+        assertEquals(1, apkResult.icons.size)
+        assertEquals(1, apkResult.bindings.size)
+        assertEquals("ComponentInfo{tv.danmaku.bili/.MainActivityV2}", apkResult.bindings.first().componentInfo)
+    }
+
+    @Test
+    fun `multi-pack import keeps candidate pool with auto-first activation and exclusive switching`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val fileVault = FileVault(context)
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.example.data.local.IconCraftDatabase::class.java
+        ).allowMainThreadQueries().build()
+
+        try {
+            val repo = com.example.data.repository.IconCraftRepository(context, db.iconCraftDao(), fileVault)
+            kotlinx.coroutines.runBlocking {
+                val proj = ProjectEntity(
+                    projectId = "p_multi",
+                    name = "MultiPack",
+                    packageName = "com.iconcraft.pack.multi",
+                    versionCode = 1,
+                    versionName = "1.0",
+                    author = "Tester",
+                    exportResolutionPx = 192,
+                    globalCraftRecipeJson = CraftPresets.FLYME_ALIVE.toJson()
+                )
+                repo.updateProject(proj)
+
+                val wechatApp = AppEntryEntity("app_wx", "p_multi", "微信", "com.tencent.mm", ".ui.LauncherUI")
+                repo.upsertApps(listOf(wechatApp))
+
+                val pngBytes = ByteArrayOutputStream().use { out ->
+                    val b = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
+                    b.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    b.recycle()
+                    out.toByteArray()
+                }
+
+                fun createTestZip(fileName: String, comp: String): File {
+                    val f = File(fileVault.tempBuildDir(), fileName)
+                    ZipOutputStream(FileOutputStream(f)).use { zos ->
+                        zos.putNextEntry(ZipEntry("assets/appfilter.xml"))
+                        zos.write("""<resources><item component="$comp" drawable="ic_wechat" /></resources>""".toByteArray())
+                        zos.closeEntry()
+                        zos.putNextEntry(ZipEntry("res/drawable-nodpi/ic_wechat.png"))
+                        zos.write(pngBytes)
+                        zos.closeEntry()
+                    }
+                    return f
+                }
+
+                val pack1Zip = createTestZip("pack_alpha.zip", "ComponentInfo{com.tencent.mm/.ui.LauncherUI}")
+                val pack2Zip = createTestZip("pack_beta.zip", "ComponentInfo{com.tencent.mm/.alias.Main}")
+
+                val activeSets = repo.getActiveTargetKeys("p_multi")
+                val res1 = ProjectArchiveEngine.importExternalArchiveFile(
+                    archiveFile = pack1Zip,
+                    projectId = "p_multi",
+                    isApkHint = false,
+                    fileVault = fileVault,
+                    existingApps = listOf(wechatApp),
+                    packDisplayName = "PackAlpha.zip",
+                    activeComponents = activeSets.first,
+                    activePackages = activeSets.second
+                ) { _, _ -> }
+                repo.upsertPack(res1.pack)
+                repo.insertImportChunk(res1.icons, res1.bindings)
+
+                val res2 = ProjectArchiveEngine.importExternalArchiveFile(
+                    archiveFile = pack2Zip,
+                    projectId = "p_multi",
+                    isApkHint = false,
+                    fileVault = fileVault,
+                    existingApps = listOf(wechatApp),
+                    packDisplayName = "PackBeta.zip",
+                    activeComponents = activeSets.first,
+                    activePackages = activeSets.second
+                ) { _, _ -> }
+                repo.upsertPack(res2.pack)
+                repo.insertImportChunk(res2.icons, res2.bindings)
+
+                pack1Zip.delete()
+                pack2Zip.delete()
+
+                val allBindings = repo.getBindings("p_multi")
+                assertEquals(2, allBindings.size)
+                assertTrue(allBindings.first { it.sourcePackName == "PackAlpha.zip" }.isActive)
+                assertFalse(allBindings.first { it.sourcePackName == "PackBeta.zip" }.isActive)
+
+                // PreFlightSanitizer must only export active binding
+                val planBefore = PreFlightSanitizer.buildPlan(proj, repo.getIcons("p_multi"), allBindings)
+                assertEquals(1, planBefore.bindings.size)
+                assertEquals(res1.icons.first().iconId, planBefore.bindings.first().iconId)
+
+                // Switch active candidate to PackBeta's icon
+                val betaRule = allBindings.first { it.sourcePackName == "PackBeta.zip" }
+                val betaIcon = res2.icons.first()
+                repo.activateCandidateForApp("p_multi", wechatApp, betaIcon, betaRule)
+
+                val afterBindings = repo.getBindings("p_multi")
+                assertFalse(afterBindings.first { it.sourcePackName == "PackAlpha.zip" }.isActive)
+                assertTrue(afterBindings.first { it.sourcePackName == "PackBeta.zip" }.isActive)
+
+                val planAfter = PreFlightSanitizer.buildPlan(proj, repo.getIcons("p_multi"), afterBindings)
+                assertEquals(1, planAfter.bindings.size)
+                assertEquals(betaIcon.iconId, planAfter.bindings.first().iconId)
+            }
+        } finally {
+            db.close()
+        }
     }
 }

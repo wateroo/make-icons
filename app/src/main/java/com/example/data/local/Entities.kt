@@ -51,6 +51,30 @@ data class AppEntryEntity(
 }
 
 @Entity(
+    tableName = "icon_packs",
+    foreignKeys = [
+        ForeignKey(
+            entity = ProjectEntity::class,
+            parentColumns = ["projectId"],
+            childColumns = ["projectId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("projectId")]
+)
+data class IconPackEntity(
+    @PrimaryKey val packId: String,
+    val projectId: String,
+    val displayName: String,
+    val sanitizedFolderName: String,
+    val sourceType: String, // APK, ZIP, MTZ, SINGLE, BUILT_IN, NATIVE_REDRAW
+    val localDirPath: String,
+    val iconCount: Int = 0,
+    val mappingCount: Int = 0,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
     tableName = "icon_assets",
     foreignKeys = [
         ForeignKey(
@@ -60,7 +84,7 @@ data class AppEntryEntity(
             onDelete = ForeignKey.CASCADE
         )
     ],
-    indices = [Index("projectId"), Index("sha256")]
+    indices = [Index("projectId"), Index("sha256"), Index("packId")]
 )
 data class IconAssetEntity(
     @PrimaryKey val iconId: String,
@@ -76,7 +100,9 @@ data class IconAssetEntity(
     val origin: String = "IMPORTED", // IMPORTED, NATIVE_REDRAW, BUILT_IN
     val hasCustomOverride: Boolean = false,
     val overrideRecipeJson: String? = null,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val packId: String? = null,
+    val sourcePackName: String = ""
 )
 
 @Entity(
@@ -98,7 +124,8 @@ data class IconAssetEntity(
     indices = [
         Index("projectId"),
         Index("iconId"),
-        Index(value = ["projectId", "componentInfo"], unique = true)
+        Index("packageName"),
+        Index(value = ["projectId", "componentInfo", "iconId"], unique = true)
     ]
 )
 data class BindingRuleEntity(
@@ -108,5 +135,19 @@ data class BindingRuleEntity(
     val componentInfo: String,
     val isDynamicCalendar: Boolean = false,
     val matchConfidence: Float = 1.0f,
-    val createdAt: Long = System.currentTimeMillis()
-)
+    val createdAt: Long = System.currentTimeMillis(),
+    val packageName: String = extractPackageName(componentInfo),
+    val packId: String? = null,
+    val sourcePackName: String = "",
+    val isActive: Boolean = true
+) {
+    companion object {
+        fun extractPackageName(componentInfo: String): String {
+            return componentInfo
+                .removePrefix("ComponentInfo{")
+                .removeSuffix("}")
+                .substringBefore('/')
+                .trim()
+        }
+    }
+}

@@ -291,6 +291,44 @@ object BinaryXmlDecoder {
         }
     }
 
+    data class AppFilterMappingItem(
+        val componentInfo: String,
+        val drawableName: String,
+        val isDynamicCalendar: Boolean
+    )
+
+    fun decodeAppFilterItems(axmlBytes: ByteArray): List<AppFilterMappingItem> {
+        if (axmlBytes.size < 16) return emptyList()
+        val root = parseBinaryXmlTree(axmlBytes) ?: return emptyList()
+        val result = mutableListOf<AppFilterMappingItem>()
+
+        fun walk(node: XmlNode) {
+            if (node.tag == "item" || node.tag == "calendar") {
+                val comp = (node.attrs["component"] as? AttrValue.Str)?.value?.trim()
+                val rawDrawable = (node.attrs["drawable"] as? AttrValue.Str)?.value?.trim()
+                    ?: (node.attrs["prefix"] as? AttrValue.Str)?.value?.trim()
+                val cleanDrawable = rawDrawable
+                    ?.removePrefix("@drawable/")
+                    ?.substringAfterLast('/')
+                    ?.substringBeforeLast('.')
+                    ?.trim()
+                if (!comp.isNullOrBlank() && !cleanDrawable.isNullOrBlank()) {
+                    result.add(
+                        AppFilterMappingItem(
+                            componentInfo = comp,
+                            drawableName = cleanDrawable,
+                            isDynamicCalendar = node.tag == "calendar"
+                        )
+                    )
+                }
+            }
+            node.children.forEach { walk(it) }
+        }
+
+        walk(root)
+        return result
+    }
+
     private fun renderAdaptiveIconNode(
         node: XmlNode,
         resolver: ExternalApkResourceResolver?,

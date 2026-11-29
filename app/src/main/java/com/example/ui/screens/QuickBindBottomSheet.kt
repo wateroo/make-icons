@@ -71,8 +71,11 @@ fun QuickBindBottomSheet(
     app: AppEntryEntity,
     icons: List<IconAssetEntity>,
     bindings: List<BindingRuleEntity>,
+    candidateRules: List<BindingRuleEntity> = emptyList(),
+    activeRule: BindingRuleEntity? = null,
     globalRecipe: CraftRecipe,
     onBindIcon: (IconAssetEntity, Boolean) -> Unit,
+    onActivateCandidate: (IconAssetEntity, BindingRuleEntity?, Boolean) -> Unit,
     onRedrawNative: () -> Unit,
     onAddCustomRule: (iconId: String, componentInfo: String, isCalendar: Boolean) -> Unit,
     onRemoveRule: (ruleId: String) -> Unit,
@@ -85,16 +88,31 @@ fun QuickBindBottomSheet(
         mutableStateOf(app.label.contains("日历") || app.packageName.contains("calendar", true))
     }
 
-    val currentRule = remember(bindings, app) {
-        bindings.firstOrNull { it.componentInfo == app.componentInfo }
+    val iconMap = remember(icons) { icons.associateBy { it.iconId } }
+    val currentRule = activeRule ?: remember(bindings, app) {
+        bindings.firstOrNull { it.componentInfo == app.componentInfo && it.isActive }
+            ?: bindings.firstOrNull {
+                it.packageName.equals(app.packageName, ignoreCase = true) && it.isActive
+            }
     }
-    val currentIcon = remember(currentRule, icons) {
-        currentRule?.let { r -> icons.firstOrNull { it.iconId == r.iconId } }
+    val currentIcon = remember(currentRule, iconMap) {
+        currentRule?.let { iconMap[it.iconId] }
     }
+
+    val candidateItems = remember(candidateRules, iconMap) {
+        candidateRules.mapNotNull { rule ->
+            val icon = iconMap[rule.iconId] ?: return@mapNotNull null
+            rule to icon
+        }
+    }
+
     val relatedRules = remember(bindings, currentIcon, app) {
         val iconId = currentIcon?.iconId
         if (iconId != null) bindings.filter { it.iconId == iconId }
-        else bindings.filter { it.componentInfo.contains(app.packageName) }
+        else bindings.filter {
+            it.componentInfo == app.componentInfo ||
+                it.packageName.equals(app.packageName, ignoreCase = true)
+        }
     }
 
     val recommendations = remember(app, icons) {
@@ -197,6 +215,120 @@ fun QuickBindBottomSheet(
                     if (app.isInstalled) "提取原生图标并套用全局风格重绘"
                     else "未安装应用（未来清单）无法提取原生图标"
                 )
+            }
+
+            // Package-mapped candidates from imported icon packs
+            if (candidateItems.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "包名映射候选列表 (${candidateItems.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.testTag("quick_bind_candidates_header")
+                    )
+                    candidateItems.forEach { (rule, icon) ->
+                        val isActiveCandidate = rule.ruleId == currentRule?.ruleId ||
+                            (rule.isActive && currentIcon?.iconId == icon.iconId)
+                        val sourceLabel = rule.sourcePackName.ifBlank { icon.sourcePackName }.ifBlank { "手动绑定/本地库" }
+                        val matchMode = if (rule.componentInfo == app.componentInfo) "组件精确匹配" else "同包名匹配"
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isActiveCandidate) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    width = if (isActiveCandidate) 1.5.dp else 1.dp,
+                                    color = if (isActiveCandidate) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                .clickable {
+                                    onActivateCandidate(icon, rule, isCalendarRule)
+                                    onDismiss()
+                                }
+                                .minimumInteractiveComponentSize()
+                                .testTag("quick_bind_candidate_${icon.iconId}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                AsyncImage(
+                                    model = File(icon.thumbCacheKey),
+                                    contentDescription = icon.displayName,
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(MaterialTheme.colorScheme.surface)
+                                        .padding(4.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = icon.displayName,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        Text(
+                                            text = icon.sanitizedResName,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        text = "来自：$sourceLabel · $matchMode",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isActiveCandidate) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (isActiveCandidate) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(MaterialTheme.colorScheme.primary)
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.CheckCircle,
+                                            contentDescription = "当前生效",
+                                            tint = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = "当前生效",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                    }
+                                } else {
+                                    Text(
+                                        text = "启用",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(MaterialTheme.colorScheme.surface)
+                                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Smart recommendations
@@ -344,13 +476,21 @@ fun QuickBindBottomSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text(
-                            text = rule.componentInfo,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = rule.componentInfo,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (rule.sourcePackName.isNotBlank()) {
+                                Text(
+                                    text = "来源: ${rule.sourcePackName}" + if (rule.isActive) " · 当前生效" else " · 候选未激活",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                         IconButton(onClick = { onRemoveRule(rule.ruleId) }) {
                             Icon(
                                 Icons.Default.DeleteOutline,
