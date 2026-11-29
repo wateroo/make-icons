@@ -1,0 +1,394 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import com.example.data.local.AppEntryEntity
+import com.example.data.local.BindingRuleEntity
+import com.example.data.local.IconAssetEntity
+import com.example.data.model.CraftRecipe
+import com.example.engine.SmartMatcherEngine
+import com.example.ui.components.CraftRenderedIcon
+import java.io.File
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun QuickBindBottomSheet(
+    app: AppEntryEntity,
+    icons: List<IconAssetEntity>,
+    bindings: List<BindingRuleEntity>,
+    globalRecipe: CraftRecipe,
+    onBindIcon: (IconAssetEntity, Boolean) -> Unit,
+    onRedrawNative: () -> Unit,
+    onAddCustomRule: (iconId: String, componentInfo: String, isCalendar: Boolean) -> Unit,
+    onRemoveRule: (ruleId: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var searchQuery by remember { mutableStateOf("") }
+    var extraComponent by remember { mutableStateOf("") }
+    var isCalendarRule by remember {
+        mutableStateOf(app.label.contains("日历") || app.packageName.contains("calendar", true))
+    }
+
+    val currentRule = remember(bindings, app) {
+        bindings.firstOrNull { it.componentInfo == app.componentInfo }
+    }
+    val currentIcon = remember(currentRule, icons) {
+        currentRule?.let { r -> icons.firstOrNull { it.iconId == r.iconId } }
+    }
+    val relatedRules = remember(bindings, currentIcon, app) {
+        val iconId = currentIcon?.iconId
+        if (iconId != null) bindings.filter { it.iconId == iconId }
+        else bindings.filter { it.componentInfo.contains(app.packageName) }
+    }
+
+    val recommendations = remember(app, icons) {
+        SmartMatcherEngine.recommendTopIcons(app, icons, limit = 6)
+    }
+
+    val filteredIcons = remember(icons, searchQuery) {
+        if (searchQuery.isBlank()) icons
+        else {
+            val q = searchQuery.trim().lowercase()
+            icons.filter {
+                it.displayName.lowercase().contains(q) || it.sanitizedResName.lowercase().contains(q)
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // App header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    if (currentIcon != null) {
+                        CraftRenderedIcon(
+                            originalFilePath = currentIcon.originalFilePath,
+                            recipe = globalRecipe,
+                            sizePx = 128,
+                            contentDescription = app.label,
+                            modifier = Modifier.size(48.dp)
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = app.label.take(1),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            text = app.label,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = app.componentInfo,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "关闭")
+                }
+            }
+
+            // Native redraw primary CTA
+            Button(
+                onClick = {
+                    onRedrawNative()
+                    onDismiss()
+                },
+                enabled = app.isInstalled,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("quick_bind_redraw_button")
+            ) {
+                Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (app.isInstalled) "提取原生图标并套用全局风格重绘"
+                    else "未安装应用（未来清单）无法提取原生图标"
+                )
+            }
+
+            // Smart recommendations
+            if (recommendations.isNotEmpty()) {
+                Text(
+                    text = "智能推荐前 ${recommendations.size} 项",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(vertical = 2.dp)
+                ) {
+                    items(recommendations, key = { it.icon.iconId }) { rec ->
+                        val isCurrent = currentIcon?.iconId == rec.icon.iconId
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .width(92.dp)
+                                .border(
+                                    width = if (isCurrent) 1.5.dp else 1.dp,
+                                    color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                .clickable {
+                                    onBindIcon(rec.icon, isCalendarRule)
+                                    onDismiss()
+                                }
+                                .testTag("quick_bind_rec_${rec.icon.sanitizedResName}")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                AsyncImage(
+                                    model = File(rec.icon.thumbCacheKey),
+                                    contentDescription = rec.icon.displayName,
+                                    modifier = Modifier.size(44.dp)
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = rec.icon.displayName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${(rec.score * 100).toInt()}%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Search all icons
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                placeholder = { Text("搜索图标库按文件名绑定…") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("quick_bind_search_input")
+            )
+
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 68.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 120.dp, max = 210.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(filteredIcons.take(48), key = { it.iconId }) { icon ->
+                    val bound = currentIcon?.iconId == icon.iconId
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (bound) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)
+                            .border(
+                                1.dp,
+                                if (bound) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                RoundedCornerShape(12.dp)
+                            )
+                            .clickable {
+                                onBindIcon(icon, isCalendarRule)
+                                onDismiss()
+                            }
+                            .minimumInteractiveComponentSize()
+                            .padding(6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            AsyncImage(
+                                model = File(icon.thumbCacheKey),
+                                contentDescription = icon.displayName,
+                                modifier = Modifier.size(38.dp)
+                            )
+                            Text(
+                                text = icon.sanitizedResName.removePrefix("ic_"),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (bound) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = "当前已绑定",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .align(Alignment.TopEnd)
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            // Multi-rule management
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(
+                    checked = isCalendarRule,
+                    onCheckedChange = { isCalendarRule = it }
+                )
+                Text("标记为 31 天动态日历规则", style = MaterialTheme.typography.bodyMedium)
+            }
+
+            if (relatedRules.isNotEmpty()) {
+                Text("当前关联规则 (${relatedRules.size})", style = MaterialTheme.typography.labelLarge)
+                relatedRules.forEach { rule ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = rule.componentInfo,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        IconButton(onClick = { onRemoveRule(rule.ruleId) }) {
+                            Icon(
+                                Icons.Default.DeleteOutline,
+                                contentDescription = "移除规则",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (currentIcon != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = extraComponent,
+                        onValueChange = { extraComponent = it },
+                        placeholder = { Text("追加组件规则（包名/启动类）") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            if (extraComponent.isNotBlank()) {
+                                onAddCustomRule(currentIcon.iconId, extraComponent, isCalendarRule)
+                                extraComponent = ""
+                            }
+                        },
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null)
+                        Text("追加")
+                    }
+                }
+            }
+        }
+    }
+}

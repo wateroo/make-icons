@@ -1,0 +1,6 @@
+{
+  "name": "图标工坊",
+  "description": "原生三标签页图标包制作工坊：支持主空间与分身应用扫描、图标导入裁剪适配、自适应形状精调，以及签名 APK、标准 ZIP 与 Flyme 主题包导出。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

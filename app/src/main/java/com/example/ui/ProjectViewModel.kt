@@ -1,0 +1,876 @@
+package com.example.ui
+
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.workDataOf
+import com.example.data.local.AppEntryEntity
+import com.example.data.local.BindingRuleEntity
+import com.example.data.local.IconAssetEntity
+import com.example.data.local.ProjectEntity
+import com.example.data.local.SettingsDataStore
+import com.example.data.local.StudioPreferences
+import com.example.data.local.WallpaperMode
+import com.example.data.model.CraftPresets
+import com.example.data.model.CraftRecipe
+import com.example.data.model.ExportFormat
+import com.example.data.model.ExportResult
+import com.example.data.model.PreFlightReport
+import com.example.data.model.UndoRedoManager
+import com.example.data.repository.IconCraftRepository
+import com.example.engine.AppScannerEngine
+import com.example.engine.IconProcessor
+import com.example.engine.PackExportGenerators
+import com.example.engine.PreFlightSanitizer
+import com.example.engine.ProjectArchiveEngine
+import com.example.engine.SmartMatcherEngine
+import com.example.worker.BuildExportWorker
+import com.example.worker.ImportPackWorker
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+
+data class DuplicateCluster(
+    val primaryIcon: IconAssetEntity,
+    val duplicates: List<IconAssetEntity>,
+    val matchType: String
+)
+
+data class WorkerProgressState(
+    val isRunning: Boolean = false,
+    val progress: Int = 0,
+    val message: String = "",
+    val lastExportResult: ExportResult? = null
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ProjectViewModel(application: Application) : AndroidViewModel(application) {
+
+    val repository = IconCraftRepository(application)
+    private val settingsStore = SettingsDataStore(application)
+    private val workManager = WorkManager.getInstance(application)
+    private val undoRedo = UndoRedoManager(25)
+
+    private val _activeProjectId = MutableStateFlow<String?>(null)
+    val activeProjectId: StateFlow<String?> = _activeProjectId.asStateFlow()
+
+    val preferences: StateFlow<StudioPreferences> = settingsStore.preferences
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), StudioPreferences())
+
+    val projects: StateFlow<List<ProjectEntity>> = repository.observeProjects()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeProject: StateFlow<ProjectEntity?> = _activeProjectId
+        .filterNotNull()
+        .flatMapLatest { repository.observeProject(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val apps: StateFlow<List<AppEntryEntity>> = _activeProjectId
+        .filterNotNull()
+        .flatMapLatest { repository.observeApps(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val icons: StateFlow<List<IconAssetEntity>> = _activeProjectId
+        .filterNotNull()
+        .flatMapLatest { repository.observeIcons(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val bindings: StateFlow<List<BindingRuleEntity>> = _activeProjectId
+        .filterNotNull()
+        .flatMapLatest { repository.observeBindings(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _undoRedoUi = MutableStateFlow(false to false)
+    val undoRedoUi: StateFlow<Pair<Boolean, Boolean>> = _undoRedoUi.asStateFlow()
+
+    private val _editingIconId = MutableStateFlow<String?>(null)
+    val editingIconId: StateFlow<String?> = _editingIconId.asStateFlow()
+
+    private val _isScanning = MutableStateFlow(false)
+    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+
+    private val _importState = MutableStateFlow(WorkerProgressState())
+    val importState: StateFlow<WorkerProgressState> = _importState.asStateFlow()
+
+    private val _exportState = MutableStateFlow(WorkerProgressState())
+    val exportState: StateFlow<WorkerProgressState> = _exportState.asStateFlow()
+
+    private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val snackbarMessages = _snackbarMessages.asSharedFlow()
+
+    private val _readyShareFile = MutableSharedFlow<Pair<File, String>>(extraBufferCapacity = 2)
+    val readyShareFile = _readyShareFile.asSharedFlow()
+
+    val preFlightReport: StateFlow<PreFlightReport> = combine(activeProject, icons, bindings) { proj, iconList, bindList ->
+        if (proj == null) PreFlightReport()
+        else PreFlightSanitizer.buildPlan(proj, iconList, bindList).report
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PreFlightReport())
+
+    init {
+        viewModelScope.launch {
+            val initial = repository.ensureInitialProject()
+            val savedId = preferences.value.activeProjectId
+            val targetId = if (!savedId.isNullOrBlank() && repository.getProject(savedId) != null) {
+                savedId
+            } else {
+                initial.projectId
+            }
+            _activeProjectId.value = targetId
+            settingsStore.setActiveProjectId(targetId)
+            if (repository.getApps(targetId).isEmpty()) {
+                scanAppsInternal(targetId, silent = true)
+            }
+        }
+    }
+
+    fun selectProject(projectId: String) {
+        viewModelScope.launch {
+            undoRedo.clear()
+            syncUndoFlags()
+            _editingIconId.value = null
+            _activeProjectId.value = projectId
+            settingsStore.setActiveProjectId(projectId)
+        }
+    }
+
+    fun createNewProject(name: String, packageName: String, author: String) {
+        viewModelScope.launch {
+            val created = repository.createProject(name, packageName, author)
+            selectProject(created.projectId)
+            scanAppsInternal(created.projectId, silent = true)
+            _snackbarMessages.tryEmit("已新建工程：${created.name}")
+        }
+    }
+
+    fun cloneActiveProject(newName: String) {
+        val currentId = _activeProjectId.value ?: return
+        viewModelScope.launch {
+            val cloned = repository.cloneProject(currentId, newName.ifBlank { "工程副本" })
+            if (cloned != null) {
+                selectProject(cloned.projectId)
+                _snackbarMessages.tryEmit("已克隆工程：${cloned.name}")
+            }
+        }
+    }
+
+    fun deleteProject(projectId: String) {
+        viewModelScope.launch {
+            val all = projects.value
+            if (all.size <= 1) {
+                _snackbarMessages.tryEmit("至少保留一个工程")
+                return@launch
+            }
+            repository.deleteProject(projectId)
+            val next = all.firstOrNull { it.projectId != projectId }
+            if (next != null) {
+                selectProject(next.projectId)
+            }
+            _snackbarMessages.tryEmit("已删除工程")
+        }
+    }
+
+    fun exportProjectBackup() {
+        val proj = activeProject.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = ProjectArchiveEngine.exportProjectArchive(
+                project = proj,
+                apps = apps.value,
+                icons = icons.value,
+                bindings = bindings.value,
+                fileVault = repository.fileVault
+            )
+            _readyShareFile.tryEmit(file to "application/zip")
+            _snackbarMessages.tryEmit("已打包工程备份：${file.name}")
+        }
+    }
+
+    fun importProjectBackup(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val bundle = ProjectArchiveEngine.importProjectArchive(getApplication(), uri, repository.fileVault)
+            if (bundle == null) {
+                _snackbarMessages.tryEmit("无法识别 .iconcraft.zip 工程文件")
+                return@launch
+            }
+            repository.updateProject(bundle.project)
+            repository.upsertApps(bundle.apps)
+            repository.upsertIcons(bundle.icons)
+            repository.upsertBindings(bundle.bindings)
+            withContext(Dispatchers.Main) {
+                selectProject(bundle.project.projectId)
+            }
+            _snackbarMessages.tryEmit("已恢复工程：${bundle.project.name}（${bundle.icons.size} 个图标）")
+        }
+    }
+
+    fun setDarkThemeOverride(dark: Boolean?) {
+        viewModelScope.launch { settingsStore.setDarkThemeOverride(dark) }
+    }
+
+    fun setWallpaperMode(mode: WallpaperMode) {
+        viewModelScope.launch { settingsStore.setWallpaperMode(mode) }
+    }
+
+    fun saveCustomWallpaper(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val out = File(repository.fileVault.wallpapersDir(), "custom_wallpaper_${System.currentTimeMillis()}.jpg")
+            getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(out).use { output -> input.copyTo(output) }
+            }
+            if (out.exists() && out.length() > 0) {
+                settingsStore.setWallpaperMode(WallpaperMode.CUSTOM, out.absolutePath)
+                _snackbarMessages.tryEmit("已应用自定义桌面壁纸")
+            }
+        }
+    }
+
+    fun setPreviewIconScale(scale: Float) {
+        viewModelScope.launch { settingsStore.setPreviewIconScale(scale) }
+    }
+
+    fun setShowDesktopLabels(show: Boolean) {
+        viewModelScope.launch { settingsStore.setShowDesktopLabels(show) }
+    }
+
+    fun setPreviewCalendarDay(day: Int) {
+        viewModelScope.launch { settingsStore.setPreviewCalendarDay(day) }
+    }
+
+    fun setShowSafeGuides(show: Boolean) {
+        viewModelScope.launch { settingsStore.setShowSafeGuides(show) }
+    }
+
+    fun setEditingIconId(iconId: String?) {
+        _editingIconId.value = iconId
+    }
+
+    fun undo() {
+        val pid = _activeProjectId.value ?: return
+        if (!undoRedo.canUndo) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val current = repository.captureSnapshot(pid, "current")
+            val prev = undoRedo.undo(current)
+            if (prev != null) {
+                repository.restoreSnapshot(pid, prev)
+                syncUndoFlags()
+                _snackbarMessages.tryEmit("已撤销：${prev.description}")
+            }
+        }
+    }
+
+    fun redo() {
+        val pid = _activeProjectId.value ?: return
+        if (!undoRedo.canRedo) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val current = repository.captureSnapshot(pid, "current")
+            val next = undoRedo.redo(current)
+            if (next != null) {
+                repository.restoreSnapshot(pid, next)
+                syncUndoFlags()
+                _snackbarMessages.tryEmit("已重做：${next.description}")
+            }
+        }
+    }
+
+    private suspend fun recordUndo(label: String) {
+        val pid = _activeProjectId.value ?: return
+        val snap = repository.captureSnapshot(pid, label)
+        undoRedo.recordBeforeMutation(snap)
+        syncUndoFlags()
+    }
+
+    private fun syncUndoFlags() {
+        _undoRedoUi.value = undoRedo.canUndo to undoRedo.canRedo
+    }
+
+    // --- Tab 1: Apps & Quick-Bind ---
+
+    fun scanApps() {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch {
+            scanAppsInternal(pid, silent = false)
+        }
+    }
+
+    private suspend fun scanAppsInternal(projectId: String, silent: Boolean) {
+        _isScanning.value = true
+        val summary = withContext(Dispatchers.IO) {
+            val res = AppScannerEngine.scanInstalledAndClonedApps(getApplication(), projectId)
+            val existingByKey = repository.getApps(projectId).associateBy {
+                "${it.packageName}|${it.activityName}|${it.userSerialNumber}"
+            }
+            val merged = res.apps.map { scanned ->
+                val prev = existingByKey["${scanned.packageName}|${scanned.activityName}|${scanned.userSerialNumber}"]
+                if (prev != null) scanned.copy(appId = prev.appId) else scanned
+            }
+            repository.upsertApps(merged)
+            res
+        }
+        _isScanning.value = false
+        if (!silent) {
+            _snackbarMessages.tryEmit("扫描完成：主空间 ${summary.primaryCount} 个，应用分身 ${summary.cloneCount} 个")
+        }
+    }
+
+    fun smartMatchAll() {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val currentApps = apps.value
+            val currentIcons = icons.value
+            val boundComps = bindings.value.map { it.componentInfo }.toSet()
+            val unadapted = currentApps.filter { !boundComps.contains(it.componentInfo) }
+
+            val newRules = mutableListOf<BindingRuleEntity>()
+            for (app in unadapted) {
+                val match = SmartMatcherEngine.bestMatch(app, currentIcons)
+                if (match != null) {
+                    newRules.add(
+                        BindingRuleEntity(
+                            ruleId = UUID.randomUUID().toString(),
+                            projectId = pid,
+                            iconId = match.icon.iconId,
+                            componentInfo = app.componentInfo,
+                            isDynamicCalendar = app.label.contains("日历") || app.packageName.contains("calendar"),
+                            matchConfidence = match.score
+                        )
+                    )
+                }
+            }
+            if (newRules.isNotEmpty()) {
+                recordUndo("一键智能配对 (${newRules.size}项)")
+                repository.upsertBindings(newRules)
+                _snackbarMessages.tryEmit("智能配对成功：新增 ${newRules.size} 条匹配")
+            } else {
+                _snackbarMessages.tryEmit("未发现新的高置信度匹配，可使用原图重绘兜底")
+            }
+        }
+    }
+
+    fun batchRedrawUnadapted() {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val boundComps = bindings.value.map { it.componentInfo }.toSet()
+            val targets = apps.value.filter { it.isInstalled && !boundComps.contains(it.componentInfo) }
+            if (targets.isEmpty()) {
+                _snackbarMessages.tryEmit("所有已安装应用均已适配")
+                return@launch
+            }
+            recordUndo("批量原生图标重绘")
+            val newIcons = mutableListOf<IconAssetEntity>()
+            val newBindings = mutableListOf<BindingRuleEntity>()
+            val ctx = getApplication<Application>()
+
+            for (app in targets) {
+                val bmp = AppScannerEngine.extractNativeAppIcon(ctx, app, preferForegroundLayer = true) ?: continue
+                val iconId = UUID.randomUUID().toString()
+                val (iconFile, thumbFile) = repository.fileVault.saveNormalizedIconAndThumb(pid, iconId, bmp)
+                val sha = IconProcessor.computeSha256Png(bmp)
+                val dHash = IconProcessor.computeDHash(bmp)
+                bmp.recycle()
+
+                val safeRes = PreFlightSanitizer.sanitizeName("ic_${app.packageName.substringAfterLast('.')}_${app.userSerialNumber}")
+                newIcons.add(
+                    IconAssetEntity(
+                        iconId = iconId,
+                        projectId = pid,
+                        sanitizedResName = safeRes,
+                        displayName = app.label,
+                        originalFilePath = iconFile.absolutePath,
+                        thumbCacheKey = thumbFile.absolutePath,
+                        sha256 = sha,
+                        dHash = dHash,
+                        width = 512,
+                        height = 512,
+                        origin = "NATIVE_REDRAW"
+                    )
+                )
+                newBindings.add(
+                    BindingRuleEntity(
+                        ruleId = UUID.randomUUID().toString(),
+                        projectId = pid,
+                        iconId = iconId,
+                        componentInfo = app.componentInfo,
+                        isDynamicCalendar = app.label.contains("日历") || app.packageName.contains("calendar"),
+                        matchConfidence = 1.0f
+                    )
+                )
+            }
+            if (newIcons.isNotEmpty()) {
+                repository.upsertIcons(newIcons)
+                repository.upsertBindings(newBindings)
+                _snackbarMessages.tryEmit("已提取并重绘 ${newIcons.size} 个原生图标")
+            }
+        }
+    }
+
+    fun redrawSingleAppAndBind(app: AppEntryEntity) {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val bmp = AppScannerEngine.extractNativeAppIcon(getApplication(), app, preferForegroundLayer = true)
+            if (bmp == null) {
+                _snackbarMessages.tryEmit("未能提取 ${app.label} 的原生图标")
+                return@launch
+            }
+            recordUndo("提取并重绘 ${app.label}")
+            val iconId = UUID.randomUUID().toString()
+            val (iconFile, thumbFile) = repository.fileVault.saveNormalizedIconAndThumb(pid, iconId, bmp)
+            val sha = IconProcessor.computeSha256Png(bmp)
+            val dHash = IconProcessor.computeDHash(bmp)
+            bmp.recycle()
+
+            val icon = IconAssetEntity(
+                iconId = iconId,
+                projectId = pid,
+                sanitizedResName = PreFlightSanitizer.sanitizeName("ic_${app.packageName.substringAfterLast('.')}"),
+                displayName = app.label,
+                originalFilePath = iconFile.absolutePath,
+                thumbCacheKey = thumbFile.absolutePath,
+                sha256 = sha,
+                dHash = dHash,
+                width = 512,
+                height = 512,
+                origin = "NATIVE_REDRAW"
+            )
+            repository.upsertIcons(listOf(icon))
+            repository.bindComponentToIcon(
+                projectId = pid,
+                iconId = iconId,
+                componentInfo = app.componentInfo,
+                isDynamicCalendar = app.label.contains("日历") || app.packageName.contains("calendar"),
+                confidence = 1.0f
+            )
+            _snackbarMessages.tryEmit("已提取原生图标并绑定 ${app.label}")
+        }
+    }
+
+    fun bindAppToIcon(app: AppEntryEntity, icon: IconAssetEntity, isDynamicCalendar: Boolean = false) {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            recordUndo("绑定 ${app.label}")
+            repository.bindComponentToIcon(pid, icon.iconId, app.componentInfo, isDynamicCalendar, 1.0f)
+            _snackbarMessages.tryEmit("已将 ${app.label} 绑定至 ${icon.sanitizedResName}")
+        }
+    }
+
+    fun addCustomComponentRule(iconId: String, componentInfo: String, isDynamicCalendar: Boolean) {
+        val pid = _activeProjectId.value ?: return
+        val normalized = if (componentInfo.startsWith("ComponentInfo{")) componentInfo
+        else "ComponentInfo{${componentInfo.trim()}}"
+        viewModelScope.launch(Dispatchers.IO) {
+            recordUndo("添加匹配规则")
+            repository.bindComponentToIcon(pid, iconId, normalized, isDynamicCalendar, 1.0f)
+        }
+    }
+
+    fun removeBindingRule(ruleId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            recordUndo("删除匹配规则")
+            repository.deleteBinding(ruleId)
+        }
+    }
+
+    fun addFutureApp(label: String, packageName: String, activityName: String) {
+        val pid = _activeProjectId.value ?: return
+        if (packageName.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.addFutureApp(pid, label, packageName, activityName)
+            _snackbarMessages.tryEmit("已添加未来应用：$label")
+        }
+    }
+
+    fun importExternalAppsManifest(uri: Uri) {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val text = getApplication<Application>().contentResolver.openInputStream(uri)?.bufferedReader()?.readText()
+                ?: return@launch
+            val parsed = AppScannerEngine.parseExternalAppFilterOrJson(text, pid)
+            if (parsed.isNotEmpty()) {
+                repository.upsertApps(parsed)
+                _snackbarMessages.tryEmit("已导入 ${parsed.size} 个目标应用条目")
+            } else {
+                _snackbarMessages.tryEmit("未解析到有效的 ComponentInfo 条目")
+            }
+        }
+    }
+
+    fun exportUnadaptedManifest() {
+        val proj = activeProject.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val bound = bindings.value.map { it.componentInfo }.toSet()
+            val file = PackExportGenerators.exportUnadaptedManifest(proj, apps.value, bound, repository.fileVault)
+            _readyShareFile.tryEmit(file to "text/xml")
+            _snackbarMessages.tryEmit("已生成未适配清单：${file.name}")
+        }
+    }
+
+    // --- Tab 2: Icons & Deduplication ---
+
+    fun enqueueImportUri(uri: Uri) {
+        val pid = _activeProjectId.value ?: return
+        val fileName = resolveDisplayName(getApplication(), uri) ?: "import_pack.zip"
+        val req = OneTimeWorkRequestBuilder<ImportPackWorker>()
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            .setInputData(
+                workDataOf(
+                    ImportPackWorker.KEY_PROJECT_ID to pid,
+                    ImportPackWorker.KEY_URI to uri.toString(),
+                    ImportPackWorker.KEY_FILE_NAME to fileName
+                )
+            )
+            .build()
+
+        workManager.enqueueUniqueWork("iconcraft_import", ExistingWorkPolicy.REPLACE, req)
+        viewModelScope.launch {
+            workManager.getWorkInfoByIdFlow(req.id).collect { info ->
+                if (info == null) return@collect
+                when (info.state) {
+                    WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING -> {
+                        _importState.value = WorkerProgressState(
+                            isRunning = true,
+                            progress = info.progress.getInt(ImportPackWorker.KEY_PROGRESS, 5),
+                            message = info.progress.getString(ImportPackWorker.KEY_MESSAGE) ?: "正在导入 $fileName…"
+                        )
+                    }
+                    WorkInfo.State.SUCCEEDED -> {
+                        _importState.value = WorkerProgressState(isRunning = false, progress = 100)
+                        _snackbarMessages.tryEmit(info.outputData.getString(ImportPackWorker.KEY_MESSAGE) ?: "导入完成")
+                    }
+                    WorkInfo.State.FAILED, WorkInfo.State.CANCELLED -> {
+                        _importState.value = WorkerProgressState(isRunning = false)
+                        _snackbarMessages.tryEmit(info.outputData.getString(ImportPackWorker.KEY_MESSAGE) ?: "导入失败")
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    fun findDuplicateClusters(): List<DuplicateCluster> {
+        val allIcons = icons.value
+        val visited = HashSet<String>()
+        val clusters = mutableListOf<DuplicateCluster>()
+
+        for (i in allIcons.indices) {
+            val a = allIcons[i]
+            if (visited.contains(a.iconId)) continue
+            val group = mutableListOf(a)
+            var matchType = "文件完全一致"
+            for (j in i + 1 until allIcons.size) {
+                val b = allIcons[j]
+                if (visited.contains(b.iconId)) continue
+                if (a.sha256 == b.sha256) {
+                    group.add(b)
+                } else if (IconProcessor.hammingDistance(a.dHash, b.dHash) <= 5) {
+                    group.add(b)
+                    matchType = "视觉内容相似"
+                }
+            }
+            if (group.size > 1) {
+                group.forEach { visited.add(it.iconId) }
+                val sorted = group.sortedByDescending { it.width * it.height }
+                clusters.add(DuplicateCluster(sorted.first(), sorted.drop(1), matchType))
+            }
+        }
+        return clusters
+    }
+
+    fun mergeDuplicateCluster(cluster: DuplicateCluster) {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            recordUndo("合并重复图标")
+            val dupIds = cluster.duplicates.map { it.iconId }.toSet()
+            val reassigned = bindings.value.filter { dupIds.contains(it.iconId) }
+                .map { it.copy(iconId = cluster.primaryIcon.iconId) }
+            if (reassigned.isNotEmpty()) {
+                repository.upsertBindings(reassigned)
+            }
+            repository.deleteIcons(pid, dupIds.toList())
+            _snackbarMessages.tryEmit("已保留 ${cluster.primaryIcon.sanitizedResName} 并清理 ${dupIds.size} 个重复图标")
+        }
+    }
+
+    fun mergeAllDuplicates() {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val clusters = findDuplicateClusters()
+            if (clusters.isEmpty()) {
+                _snackbarMessages.tryEmit("未检测到重复或高度相似图标")
+                return@launch
+            }
+            recordUndo("一键全部去重")
+            val toDelete = mutableListOf<String>()
+            val reassigned = mutableListOf<BindingRuleEntity>()
+            val currentBindings = bindings.value
+
+            for (c in clusters) {
+                val dupIds = c.duplicates.map { it.iconId }.toSet()
+                toDelete.addAll(dupIds)
+                currentBindings.filter { dupIds.contains(it.iconId) }.forEach { b ->
+                    reassigned.add(b.copy(iconId = c.primaryIcon.iconId))
+                }
+            }
+            if (reassigned.isNotEmpty()) repository.upsertBindings(reassigned)
+            repository.deleteIcons(pid, toDelete)
+            _snackbarMessages.tryEmit("去重完成：清理 ${toDelete.size} 个重复图标并无缝迁移规则")
+        }
+    }
+
+    fun batchApplyRecipeOverride(iconIds: List<String>, recipe: CraftRecipe) {
+        viewModelScope.launch(Dispatchers.IO) {
+            recordUndo("批量应用自定义配方")
+            repository.updateIconOverrides(iconIds, hasOverride = true, recipeJson = recipe.toJson())
+            _snackbarMessages.tryEmit("已为 ${iconIds.size} 个图标写入独立配方")
+        }
+    }
+
+    fun batchResetToGlobalRecipe(iconIds: List<String>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            recordUndo("批量重置为全局配方")
+            repository.updateIconOverrides(iconIds, hasOverride = false, recipeJson = null)
+            _snackbarMessages.tryEmit("已将 ${iconIds.size} 个图标重置为全局配方")
+        }
+    }
+
+    fun batchUnbindIcons(iconIds: List<String>) {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            recordUndo("批量解绑图标")
+            repository.deleteBindingsByIconIds(pid, iconIds)
+            _snackbarMessages.tryEmit("已解除 ${iconIds.size} 个图标的绑定规则")
+        }
+    }
+
+    fun batchDeleteIcons(iconIds: List<String>) {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            recordUndo("批量删除图标")
+            if (_editingIconId.value in iconIds) _editingIconId.value = null
+            repository.deleteIcons(pid, iconIds)
+            _snackbarMessages.tryEmit("已删除 ${iconIds.size} 个图标")
+        }
+    }
+
+    // --- Tab 3: Craft Recipe & Export ---
+
+    fun updateActiveRecipe(recipe: CraftRecipe, recordHistory: Boolean = true) {
+        val pid = _activeProjectId.value ?: return
+        val targetIconId = _editingIconId.value
+        viewModelScope.launch(Dispatchers.IO) {
+            if (recordHistory) {
+                recordUndo(if (targetIconId == null) "调整全局配方" else "调整单图覆盖")
+            }
+            if (targetIconId == null) {
+                val proj = repository.getProject(pid) ?: return@launch
+                repository.updateProject(proj.copy(globalCraftRecipeJson = recipe.toJson()))
+            } else {
+                repository.updateIconOverrides(listOf(targetIconId), hasOverride = true, recipeJson = recipe.toJson())
+            }
+        }
+    }
+
+    fun resetEditingIconToGlobal() {
+        val iconId = _editingIconId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            recordUndo("重置单图为全局配方")
+            repository.updateIconOverrides(listOf(iconId), hasOverride = false, recipeJson = null)
+            _snackbarMessages.tryEmit("已重置为全局配方")
+        }
+    }
+
+    fun autoTrimSingleIcon(iconId: String) {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val icon = icons.value.firstOrNull { it.iconId == iconId } ?: return@launch
+            val bmp = repository.fileVault.loadBitmap(icon.originalFilePath) ?: return@launch
+            val trimmed = IconProcessor.autoTrimAndNormalize(bmp, 512, safePaddingRatio = 0.06f)
+            bmp.recycle()
+            val (iconFile, thumbFile) = repository.fileVault.saveNormalizedIconAndThumb(pid, iconId, trimmed)
+            val sha = IconProcessor.computeSha256Png(trimmed)
+            val dHash = IconProcessor.computeDHash(trimmed)
+            trimmed.recycle()
+            repository.upsertIcons(
+                listOf(
+                    icon.copy(
+                        originalFilePath = iconFile.absolutePath,
+                        thumbCacheKey = thumbFile.absolutePath,
+                        sha256 = sha,
+                        dHash = dHash
+                    )
+                )
+            )
+            _snackbarMessages.tryEmit("已自动裁除 ${icon.displayName} 边缘透明留白")
+        }
+    }
+
+    fun bakeCropToIcon(iconId: String, recipe: CraftRecipe) {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val icon = icons.value.firstOrNull { it.iconId == iconId } ?: return@launch
+            val src = repository.fileVault.loadBitmap(icon.originalFilePath) ?: return@launch
+            val zoom = recipe.cropZoom.coerceIn(1.0f, 2.2f)
+            val cropW = (src.width / zoom).toInt().coerceAtLeast(1)
+            val cropH = (src.height / zoom).toInt().coerceAtLeast(1)
+            val left = ((src.width - cropW) / 2).coerceIn(0, src.width - 1)
+            val top = ((src.height - cropH) / 2).coerceIn(0, src.height - 1)
+
+            val cropped = android.graphics.Bitmap.createBitmap(512, 512, android.graphics.Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(cropped)
+            val dstSize = 512f * recipe.foregroundScale.coerceIn(0.45f, 1.25f)
+            val cx = 256f + 512f * recipe.offsetX
+            val cy = 256f + 512f * recipe.offsetY
+            val dstRect = android.graphics.RectF(cx - dstSize / 2f, cy - dstSize / 2f, cx + dstSize / 2f, cy + dstSize / 2f)
+            val srcRect = android.graphics.Rect(left, top, (left + cropW).coerceAtMost(src.width), (top + cropH).coerceAtMost(src.height))
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(src, srcRect, dstRect, paint)
+            src.recycle()
+
+            val (iconFile, thumbFile) = repository.fileVault.saveNormalizedIconAndThumb(pid, iconId, cropped)
+            val sha = IconProcessor.computeSha256Png(cropped)
+            val dHash = IconProcessor.computeDHash(cropped)
+            cropped.recycle()
+
+            recordUndo("固化裁剪与缩放")
+            val resetRecipe = recipe.copy(cropZoom = 1.0f, foregroundScale = 0.80f, offsetX = 0f, offsetY = 0f)
+            repository.upsertIcons(
+                listOf(
+                    icon.copy(
+                        originalFilePath = iconFile.absolutePath,
+                        thumbCacheKey = thumbFile.absolutePath,
+                        sha256 = sha,
+                        dHash = dHash,
+                        hasCustomOverride = true,
+                        overrideRecipeJson = resetRecipe.toJson()
+                    )
+                )
+            )
+            _snackbarMessages.tryEmit("已将裁剪与缩放结果固化到原图，随时适配各种自适应形状")
+        }
+    }
+
+    fun updateProjectMetadata(
+        name: String,
+        packageName: String,
+        versionCode: Int,
+        versionName: String,
+        author: String,
+        exportResolutionPx: Int
+    ) {
+        val proj = activeProject.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.updateProject(
+                proj.copy(
+                    name = name.trim().ifBlank { proj.name },
+                    packageName = packageName.trim().ifBlank { proj.packageName },
+                    versionCode = versionCode.coerceAtLeast(1),
+                    versionName = versionName.trim().ifBlank { "1.0.0" },
+                    author = author.trim().ifBlank { "IconCraft" },
+                    exportResolutionPx = exportResolutionPx
+                )
+            )
+            _snackbarMessages.tryEmit("已保存导出配置")
+        }
+    }
+
+    fun enqueueBuildExport(format: ExportFormat) {
+        val pid = _activeProjectId.value ?: return
+        val req = OneTimeWorkRequestBuilder<BuildExportWorker>()
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            .setInputData(
+                workDataOf(
+                    BuildExportWorker.KEY_PROJECT_ID to pid,
+                    BuildExportWorker.KEY_FORMAT to format.name
+                )
+            )
+            .build()
+
+        workManager.enqueueUniqueWork("iconcraft_export", ExistingWorkPolicy.REPLACE, req)
+        viewModelScope.launch {
+            workManager.getWorkInfoByIdFlow(req.id).collect { info ->
+                if (info == null) return@collect
+                when (info.state) {
+                    WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING -> {
+                        _exportState.value = _exportState.value.copy(
+                            isRunning = true,
+                            progress = info.progress.getInt(BuildExportWorker.KEY_PROGRESS, 5),
+                            message = info.progress.getString(BuildExportWorker.KEY_MESSAGE) ?: "正在构建 ${format.title}…"
+                        )
+                    }
+                    WorkInfo.State.SUCCEEDED -> {
+                        val outPath = info.outputData.getString(BuildExportWorker.KEY_OUT_PATH).orEmpty()
+                        val outName = info.outputData.getString(BuildExportWorker.KEY_OUT_NAME).orEmpty()
+                        val outSize = info.outputData.getLong(BuildExportWorker.KEY_OUT_SIZE, 0L)
+                        val sha = info.outputData.getString(BuildExportWorker.KEY_SHA_SHORT).orEmpty()
+                        val iconCount = info.outputData.getInt(BuildExportWorker.KEY_ICON_COUNT, 0)
+                        val bindCount = info.outputData.getInt(BuildExportWorker.KEY_BINDING_COUNT, 0)
+                        val vCode = info.outputData.getInt(BuildExportWorker.KEY_VERSION_CODE, 1)
+
+                        val result = ExportResult(
+                            format = format,
+                            filePath = outPath,
+                            fileName = outName,
+                            sizeBytes = outSize,
+                            sha256Short = sha,
+                            iconCount = iconCount,
+                            bindingCount = bindCount,
+                            versionCodeUsed = vCode
+                        )
+                        _exportState.value = WorkerProgressState(
+                            isRunning = false,
+                            progress = 100,
+                            message = "${format.title} 构建完成",
+                            lastExportResult = result
+                        )
+                        _snackbarMessages.tryEmit("${format.title} 生成成功（$outName）")
+                    }
+                    WorkInfo.State.FAILED, WorkInfo.State.CANCELLED -> {
+                        _exportState.value = _exportState.value.copy(
+                            isRunning = false,
+                            message = info.outputData.getString(BuildExportWorker.KEY_MESSAGE) ?: "构建失败"
+                        )
+                        _snackbarMessages.tryEmit(_exportState.value.message)
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    fun getCurrentEffectiveRecipe(): CraftRecipe {
+        val proj = activeProject.value ?: return CraftPresets.FLYME_ALIVE
+        val global = CraftRecipe.fromJson(proj.globalCraftRecipeJson)
+        val iconId = _editingIconId.value ?: return global
+        val icon = icons.value.firstOrNull { it.iconId == iconId } ?: return global
+        return if (icon.hasCustomOverride && !icon.overrideRecipeJson.isNullOrBlank()) {
+            CraftRecipe.fromJson(icon.overrideRecipeJson)
+        } else global
+    }
+
+    private fun resolveDisplayName(context: Context, uri: Uri): String? {
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/')
+    }
+}
