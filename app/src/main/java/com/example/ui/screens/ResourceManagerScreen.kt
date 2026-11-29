@@ -55,6 +55,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -116,6 +117,8 @@ fun ResourceManagerScreen(
     onConsolidateNow: () -> Unit = {},
     onSaveConsolidatedZip: (File) -> Unit = {},
     onShareConsolidatedZip: (File) -> Unit = {},
+    onClearConsolidated: () -> Unit = {},
+    onTogglePackEnabled: (String, Boolean) -> Unit = { _, _ -> },
     onNavigateToExportCenter: () -> Unit = {},
     onExportPackGroup: (String) -> Unit,
     onDeletePackGroup: (String) -> Unit,
@@ -160,10 +163,15 @@ fun ResourceManagerScreen(
     val activeRuleCount = resourceIndex?.activeRuleCount ?: remember(bindings) { bindings.count { it.isActive } }
     val candidateRuleCount = resourceIndex?.candidateRuleCount ?: remember(bindings) { bindings.count { !it.isActive } }
 
+    val masterPack = remember(packs) {
+        packs.firstOrNull { it.packId.startsWith("consolidated_master") || it.sourceType == "CONSOLIDATED" }
+    }
+
     val filteredPacks = remember(packs, searchQuery) {
+        val subPacks = packs.filter { !it.packId.startsWith("consolidated_master") && it.sourceType != "CONSOLIDATED" }
         val q = searchQuery.trim().lowercase()
-        if (q.isEmpty()) packs
-        else packs.filter {
+        if (q.isEmpty()) subPacks
+        else subPacks.filter {
             it.displayName.lowercase().contains(q) || it.sourceType.lowercase().contains(q)
         }
     }
@@ -454,18 +462,23 @@ fun ResourceManagerScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    if (icons.isNotEmpty() || consolidatedSummary != null) {
+                    if (icons.isNotEmpty() || consolidatedSummary != null || masterPack != null) {
                         item(key = "consolidated_master_pack_card") {
                             ConsolidatedMasterPackCard(
                                 summary = consolidatedSummary,
+                                masterPack = masterPack,
                                 currentIconCount = icons.size,
                                 currentActiveRuleCount = activeRuleCount,
                                 currentCandidateRuleCount = candidateRuleCount,
-                                packCount = packs.size,
+                                packCount = filteredPacks.size,
                                 isBusy = importState.isRunning || consolidationState.isRunning,
                                 onConsolidateNow = onConsolidateNow,
                                 onSaveZip = { file -> onSaveConsolidatedZip(file) },
                                 onShareZip = { file -> onShareConsolidatedZip(file) },
+                                onClear = onClearConsolidated,
+                                onToggleEnabled = { enabled ->
+                                    masterPack?.let { onTogglePackEnabled(it.packId, enabled) }
+                                },
                                 onNavigateToExportCenter = onNavigateToExportCenter
                             )
                         }
@@ -485,6 +498,7 @@ fun ResourceManagerScreen(
                             activeMappingCount = activeMappingCount,
                             diskSizeText = sizeText,
                             previewIcons = packIcons.take(4),
+                            onToggleEnabled = { enabled -> onTogglePackEnabled(pack.packId, enabled) },
                             onBrowseIcons = {
                                 activePackFilterId = pack.packId
                                 viewMode = ResourceViewMode.LIST
@@ -889,6 +903,7 @@ private fun PackGroupCard(
     activeMappingCount: Int,
     diskSizeText: String,
     previewIcons: List<IconAssetEntity>,
+    onToggleEnabled: (Boolean) -> Unit,
     onBrowseIcons: () -> Unit,
     onExportZip: () -> Unit,
     onDelete: () -> Unit
@@ -933,9 +948,16 @@ private fun PackGroupCard(
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "本地存储已归档：icons/ + appfilter.xml + mapping.json",
+                        text = if (pack.isEnabled) "状态：已启用 · 其图标与规则出现在勾选列表" else "状态：已停用 · 暂不出现在候选列表",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (pack.isEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                    )
+                }
+                Column(horizontalAlignment = Alignment.End, modifier = Modifier.padding(start = 8.dp)) {
+                    Switch(
+                        checked = pack.isEnabled,
+                        onCheckedChange = onToggleEnabled,
+                        modifier = Modifier.testTag("pack_switch_${pack.packId}")
                     )
                 }
             }
@@ -1009,6 +1031,7 @@ private fun formatByteSize(bytes: Long): String {
 @Composable
 private fun ConsolidatedMasterPackCard(
     summary: ConsolidatedPackSummary?,
+    masterPack: IconPackEntity?,
     currentIconCount: Int,
     currentActiveRuleCount: Int,
     currentCandidateRuleCount: Int,
@@ -1017,9 +1040,13 @@ private fun ConsolidatedMasterPackCard(
     onConsolidateNow: () -> Unit,
     onSaveZip: (File) -> Unit,
     onShareZip: (File) -> Unit,
+    onClear: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
     onNavigateToExportCenter: () -> Unit
 ) {
     val zipFile = summary?.zipFilePath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() }
+    var showClearDialog by remember { mutableStateOf(false) }
+
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f),
@@ -1045,22 +1072,55 @@ private fun ConsolidatedMasterPackCard(
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(20.dp)
                     )
+                    Column {
+                        Text(
+                            text = "汇总完整包（去重整理）",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (masterPack != null) {
+                            Text(
+                                text = if (masterPack.isEnabled) "已启用 · 汇总规则与图标出现在勾选列表" else "已停用 · 暂不出现在候选列表",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (masterPack.isEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (summary != null || masterPack != null) {
+                        IconButton(
+                            onClick = { showClearDialog = true },
+                            modifier = Modifier
+                                .size(36.dp)
+                                .testTag("clear_consolidated_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteOutline,
+                                contentDescription = "清空汇总完整包",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    if (masterPack != null) {
+                        Switch(
+                            checked = masterPack.isEnabled,
+                            onCheckedChange = onToggleEnabled,
+                            modifier = Modifier.testTag("consolidated_master_switch")
+                        )
+                    }
                     Text(
-                        text = "汇总完整包（去重整理）",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface
+                        text = if (zipFile != null || masterPack != null) "已自动生成" else "待整理",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (zipFile != null || masterPack != null) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (zipFile != null || masterPack != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer)
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
-                Text(
-                    text = if (zipFile != null) "已自动生成" else "待整理",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (zipFile != null) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (zipFile != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer)
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                )
             }
 
             if (summary != null) {
@@ -1146,6 +1206,29 @@ private fun ConsolidatedMasterPackCard(
                 }
             }
         }
+    }
+
+    if (showClearDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearDialog = false },
+            title = { Text("清空汇总完整包") },
+            text = { Text("确定要清空当前的汇总完整包吗？将清除已整理的汇总包缓存与实体数据，已导入的各个图标分组资源包不受任何影响。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onClear()
+                        showClearDialog = false
+                    }
+                ) {
+                    Text("确定清空", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearDialog = false }) {
+                    Text("取消")
+                }
+            }
+        )
     }
 }
 

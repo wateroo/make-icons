@@ -409,6 +409,8 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
                                 onShareConsolidatedZip = { file ->
                                     shareFile(file, "application/zip")
                                 },
+                                onClearConsolidated = viewModel::clearConsolidatedPack,
+                                onTogglePackEnabled = viewModel::togglePackEnabled,
                                 onNavigateToExportCenter = {
                                     navigateToTab(StudioTab.EXPORT_CENTER.route)
                                 },

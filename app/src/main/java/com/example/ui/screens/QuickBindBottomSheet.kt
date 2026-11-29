@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -105,7 +106,11 @@ fun QuickBindBottomSheet(
         candidateRules.mapNotNull { rule ->
             val icon = iconMap[rule.iconId] ?: return@mapNotNull null
             rule to icon
-        }
+        }.sortedWith(
+            compareByDescending<Pair<BindingRuleEntity, IconAssetEntity>> { it.first.isActive }
+                .thenByDescending { resolveSourcePackLabel(it.first.sourcePackName, it.second) == "汇总完整包" }
+                .thenByDescending { it.first.matchConfidence }
+        )
     }
 
     val distinctCandidateSources = remember(candidateItems) {
@@ -625,6 +630,9 @@ fun QuickBindBottomSheet(
 }
 
 private fun resolveSourcePackLabel(ruleSourceName: String, icon: IconAssetEntity): String {
+    if (icon.packId?.startsWith("consolidated_master") == true || icon.origin == "CONSOLIDATED" || ruleSourceName.contains("汇总") || icon.sourcePackName.contains("汇总")) {
+        return "汇总完整包"
+    }
     val explicit = ruleSourceName.ifBlank { icon.sourcePackName }.trim()
     if (explicit.isNotBlank()) return explicit
     return when (icon.origin) {
@@ -640,27 +648,32 @@ private fun SourcePackTagBadge(
     highlighted: Boolean,
     modifier: Modifier = Modifier
 ) {
+    val isMasterPack = text.contains("汇总完整包")
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         modifier = modifier
             .clip(RoundedCornerShape(6.dp))
             .background(
-                if (highlighted) MaterialTheme.colorScheme.secondaryContainer
-                else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                when {
+                    isMasterPack -> MaterialTheme.colorScheme.primaryContainer
+                    highlighted -> MaterialTheme.colorScheme.secondaryContainer
+                    else -> MaterialTheme.colorScheme.surfaceVariant
+                }
             )
             .padding(horizontal = 7.dp, vertical = 3.dp)
     ) {
         Icon(
-            imageVector = Icons.Default.FolderZip,
+            imageVector = if (isMasterPack) Icons.Default.AutoAwesome else Icons.Default.FolderZip,
             contentDescription = null,
-            tint = if (highlighted) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+            tint = if (isMasterPack) MaterialTheme.colorScheme.primary else if (highlighted) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(12.dp)
         )
         Text(
             text = text,
             style = MaterialTheme.typography.labelSmall,
-            color = if (highlighted) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+            fontWeight = if (isMasterPack) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal,
+            color = if (isMasterPack) MaterialTheme.colorScheme.primary else if (highlighted) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )

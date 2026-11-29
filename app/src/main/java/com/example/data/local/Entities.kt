@@ -71,6 +71,7 @@ data class IconPackEntity(
     val localDirPath: String,
     val iconCount: Int = 0,
     val mappingCount: Int = 0,
+    val isEnabled: Boolean = true,
     val createdAt: Long = System.currentTimeMillis()
 )
 

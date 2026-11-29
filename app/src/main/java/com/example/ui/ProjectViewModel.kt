@@ -117,15 +117,23 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
         .flatMapLatest { repository.observePacks(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val icons: StateFlow<List<IconAssetEntity>> = _activeProjectId
-        .filterNotNull()
-        .flatMapLatest { repository.observeIcons(it) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val icons: StateFlow<List<IconAssetEntity>> = combine(
+        _activeProjectId.filterNotNull().flatMapLatest { repository.observeIcons(it) },
+        packs
+    ) { iconList, packList ->
+        val disabledPackIds = packList.filter { !it.isEnabled }.mapTo(HashSet()) { it.packId }
+        if (disabledPackIds.isEmpty()) iconList
+        else iconList.filter { it.packId.isNullOrBlank() || !disabledPackIds.contains(it.packId) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val bindings: StateFlow<List<BindingRuleEntity>> = _activeProjectId
-        .filterNotNull()
-        .flatMapLatest { repository.observeBindings(it) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val bindings: StateFlow<List<BindingRuleEntity>> = combine(
+        _activeProjectId.filterNotNull().flatMapLatest { repository.observeBindings(it) },
+        packs
+    ) { bindingList, packList ->
+        val disabledPackIds = packList.filter { !it.isEnabled }.mapTo(HashSet()) { it.packId }
+        if (disabledPackIds.isEmpty()) bindingList
+        else bindingList.filter { it.packId.isNullOrBlank() || !disabledPackIds.contains(it.packId) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _undoRedoUi = MutableStateFlow(false to false)
     val undoRedoUi: StateFlow<Pair<Boolean, Boolean>> = _undoRedoUi.asStateFlow()
@@ -630,6 +638,25 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
             val packHint = candidateRule?.sourcePackName?.ifBlank { icon.sourcePackName }.orEmpty()
             val suffix = if (packHint.isNotBlank()) "（来自 $packHint）" else ""
             _snackbarMessages.tryEmit("已切换 ${app.label} 为 ${icon.displayName}$suffix")
+        }
+    }
+
+    fun togglePackEnabled(packId: String, isEnabled: Boolean) {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.togglePackEnabled(packId, isEnabled)
+            val pack = repository.getPackById(packId)
+            val name = pack?.displayName ?: "该资源组"
+            _snackbarMessages.tryEmit(if (isEnabled) "已启用「$name」，其图标与规则将出现在候选列表中" else "已禁用「$name」，将隐藏其图标与映射候选")
+        }
+    }
+
+    fun clearConsolidatedPack() {
+        val pid = _activeProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.clearProjectConsolidatedPack(pid)
+            _consolidatedSummary.value = null
+            _snackbarMessages.tryEmit("已清空当前工程的汇总完整包缓存")
         }
     }
 

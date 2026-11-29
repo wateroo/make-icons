@@ -63,8 +63,14 @@ interface IconCraftDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPacks(packs: List<IconPackEntity>)
 
+    @Query("UPDATE icon_packs SET isEnabled = :isEnabled WHERE packId = :packId")
+    suspend fun togglePackEnabled(packId: String, isEnabled: Boolean)
+
     @Query("DELETE FROM icon_packs WHERE packId = :packId")
     suspend fun deletePackById(packId: String)
+
+    @Query("DELETE FROM icon_packs WHERE projectId = :projectId")
+    suspend fun deletePacksForProject(projectId: String)
 
     // Icons
     @Query("SELECT * FROM icon_assets WHERE projectId = :projectId ORDER BY createdAt DESC")
@@ -213,5 +219,29 @@ interface IconCraftDao {
         }
         deleteIconsByPackId(projectId, packId)
         deletePackById(packId)
+    }
+
+    @Transaction
+    suspend fun saveMasterPackTransaction(
+        projectId: String,
+        masterPack: IconPackEntity,
+        masterIcons: List<IconAssetEntity>,
+        masterRules: List<BindingRuleEntity>
+    ) {
+        val masterPackId = masterPack.packId
+        deleteBindingsByPackId(projectId, masterPackId)
+        val existingMasterIcons = getIconsByPack(projectId, masterPackId)
+        if (existingMasterIcons.isNotEmpty()) {
+            for (chunk in existingMasterIcons.map { it.iconId }.chunked(500)) {
+                deleteIconsByIds(chunk)
+            }
+        }
+        upsertPack(masterPack)
+        for (chunk in masterIcons.chunked(500)) {
+            upsertIcons(chunk)
+        }
+        for (chunk in masterRules.chunked(500)) {
+            upsertBindings(chunk)
+        }
     }
 }

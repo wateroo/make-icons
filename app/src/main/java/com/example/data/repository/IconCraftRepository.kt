@@ -343,19 +343,21 @@ class IconCraftRepository(
         if (packs.isNotEmpty()) dao.upsertPacks(packs)
     }
 
-    suspend fun deletePackGroup(projectId: String, packId: String) = withContext(Dispatchers.IO) {
-        val pack = dao.getPackById(packId)
-        val packIcons = dao.getIconsByPack(projectId, packId)
-        val iconIds = packIcons.map { it.iconId }
-        dao.deletePackGroupTransaction(projectId, packId, iconIds)
-        if (packIcons.isNotEmpty()) {
-            for (icon in packIcons) {
-                fileVault.deleteIconFiles(projectId, icon.iconId, icon.originalFilePath)
+    suspend fun togglePackEnabled(packId: String, isEnabled: Boolean) = withContext(Dispatchers.IO) {
+        dao.togglePackEnabled(packId, isEnabled)
+    }
+
+    suspend fun clearProjectConsolidatedPack(projectId: String) = withContext(Dispatchers.IO) {
+        val masterPackId = "consolidated_master_$projectId"
+        dao.deleteBindingsByPackId(projectId, masterPackId)
+        val masterIcons = dao.getIconsByPack(projectId, masterPackId)
+        if (masterIcons.isNotEmpty()) {
+            for (chunk in masterIcons.map { it.iconId }.chunked(500)) {
+                dao.deleteIconsByIds(chunk)
             }
         }
-        if (pack != null) {
-            fileVault.deletePackDir(pack.localDirPath)
-        }
+        dao.deletePackById(masterPackId)
+        fileVault.consolidatedDir(projectId).deleteRecursively()
     }
 
     suspend fun getActiveTargetKeys(projectId: String): Pair<MutableSet<String>, MutableSet<String>> {
@@ -477,6 +479,24 @@ class IconCraftRepository(
 
     suspend fun replaceBindingsForProject(projectId: String, newBindings: List<BindingRuleEntity>) {
         dao.replaceBindingsForProject(projectId, newBindings)
+    }
+
+    suspend fun deletePackGroup(projectId: String, packId: String) = withContext(Dispatchers.IO) {
+        val icons = dao.getIconsByPack(projectId, packId)
+        for (icon in icons) {
+            fileVault.deleteIconFiles(projectId, icon.iconId, icon.originalFilePath)
+        }
+        val iconIds = icons.map { it.iconId }
+        dao.deletePackGroupTransaction(projectId, packId, iconIds)
+    }
+
+    suspend fun saveMasterPackConsolidation(
+        projectId: String,
+        masterPack: IconPackEntity,
+        masterIcons: List<IconAssetEntity>,
+        masterRules: List<BindingRuleEntity>
+    ) = withContext(Dispatchers.IO) {
+        dao.saveMasterPackTransaction(projectId, masterPack, masterIcons, masterRules)
     }
 
     suspend fun consolidateDatabaseAtomic(

@@ -287,34 +287,80 @@ object ConsolidationEngine {
             }
 
         // 4. Persist consolidated icons & rules atomically in ONE Room transaction + clean duplicate files
+        // 4. Persist consolidated icons & rules atomically in ONE Room transaction + clean duplicate files
         onProgress(64, "正在同步去重后的数据到本地数据库…")
+        val masterPackId = "consolidated_master_$projectId"
+        val consolidatedDir = fileVault.consolidatedDir(projectId)
+        val consolidatedIconsDir = File(consolidatedDir, "icons").apply { mkdirs() }
+        val consolidatedThumbsDir = File(consolidatedDir, "thumbs").apply { mkdirs() }
+
+        // Parallel copy surviving icon files to consolidatedDir
+        coroutineScope {
+            normalizedSurvivingIcons.chunked(32).forEach { chunk ->
+                chunk.map { icon ->
+                    async(worker) {
+                        val srcFile = File(icon.originalFilePath)
+                        val destFile = File(consolidatedIconsDir, "${icon.sanitizedResName}.png")
+                        if (srcFile.exists() && (!destFile.exists() || destFile.length() == 0L)) {
+                            srcFile.copyTo(destFile, overwrite = true)
+                        }
+                        val srcThumb = File(icon.thumbCacheKey)
+                        val destThumb = File(consolidatedThumbsDir, "${icon.sanitizedResName}.png")
+                        if (srcThumb.exists() && (!destThumb.exists() || destThumb.length() == 0L)) {
+                            srcThumb.copyTo(destThumb, overwrite = true)
+                        } else if (destFile.exists() && (!destThumb.exists() || destThumb.length() == 0L)) {
+                            destFile.copyTo(destThumb, overwrite = true)
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+
+        val finalSurvivingIcons = normalizedSurvivingIcons.map { icon ->
+            val destFile = File(consolidatedIconsDir, "${icon.sanitizedResName}.png")
+            val destThumb = File(consolidatedThumbsDir, "${icon.sanitizedResName}.png")
+            icon.copy(
+                originalFilePath = if (destFile.exists()) destFile.absolutePath else icon.originalFilePath,
+                thumbCacheKey = if (destThumb.exists()) destThumb.absolutePath else icon.thumbCacheKey,
+                packId = masterPackId,
+                sourcePackName = "汇总完整包"
+            )
+        }
+        val finalOrganizedRules = organizedRules.map { rule ->
+            rule.copy(
+                packId = masterPackId,
+                sourcePackName = "汇总完整包"
+            )
+        }
+
+        val masterPack = IconPackEntity(
+            packId = masterPackId,
+            projectId = projectId,
+            displayName = "汇总完整包",
+            sanitizedFolderName = "consolidated_master",
+            sourceType = "CONSOLIDATED",
+            localDirPath = consolidatedDir.absolutePath,
+            iconCount = finalSurvivingIcons.size,
+            mappingCount = finalOrganizedRules.size,
+            isEnabled = true
+        )
+
         val rawIconById = rawIcons.associateBy { it.iconId }
-        val survivingIds = normalizedSurvivingIcons.mapTo(HashSet(normalizedSurvivingIcons.size * 2)) { it.iconId }
+        val survivingIds = finalSurvivingIcons.mapTo(HashSet(finalSurvivingIcons.size * 2)) { it.iconId }
         val removedIcons = rawIcons.filter { !survivingIds.contains(it.iconId) }
-        val survivingPaths = normalizedSurvivingIcons.mapTo(HashSet(normalizedSurvivingIcons.size * 2)) { it.originalFilePath }
-        val changedIcons = normalizedSurvivingIcons.filter { icon ->
+        val survivingPaths = finalSurvivingIcons.mapTo(HashSet(finalSurvivingIcons.size * 2)) { it.originalFilePath }
+        val changedIcons = finalSurvivingIcons.filter { icon ->
             val orig = rawIconById[icon.iconId]
             orig == null || orig != icon
         }
-
-        val updatedPacks = if (packs.isNotEmpty()) {
-            val iconCountsByPack = normalizedSurvivingIcons.groupingBy { it.packId }.eachCount()
-            val ruleCountsByPack = organizedRules.groupingBy { it.packId }.eachCount()
-            packs.map { pack ->
-                pack.copy(
-                    iconCount = iconCountsByPack[pack.packId] ?: 0,
-                    mappingCount = ruleCountsByPack[pack.packId] ?: 0
-                )
-            }
-        } else emptyList()
 
         repository.consolidateDatabaseAtomic(
             projectId = projectId,
             removedIcons = removedIcons,
             survivingPaths = survivingPaths,
             changedIcons = changedIcons,
-            organizedBindings = organizedRules,
-            updatedPacks = updatedPacks
+            organizedBindings = finalOrganizedRules,
+            updatedPacks = listOf(masterPack)
         )
 
         // 5. Stream complete consolidated master pack manifests & icons (zero huge DOM/String OOM spikes)
@@ -326,7 +372,6 @@ object ConsolidationEngine {
             iconResById[icon.iconId] = icon.sanitizedResName
         }
 
-        val consolidatedDir = fileVault.consolidatedDir(projectId)
         val appfilterFile = File(consolidatedDir, "appfilter.xml")
         val drawableFile = File(consolidatedDir, "drawable.xml")
         val iconPackFile = File(consolidatedDir, "icon_pack.xml")
