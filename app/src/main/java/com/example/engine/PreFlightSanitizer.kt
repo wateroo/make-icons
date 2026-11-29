@@ -19,11 +19,14 @@ data class SanitizedIconEntry(
 object PreFlightSanitizer {
 
     private val coreTokens = listOf("phone", "message", "sms", "camera", "gallery", "browser", "setting")
+    private val nonAlnumRegex = Regex("[^a-z0-9_]")
+    private val multiUnderscoreRegex = Regex("_+")
+    private val packageFormatRegex = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
 
     fun sanitizeName(raw: String): String {
         val cleaned = raw.lowercase()
-            .replace(Regex("[^a-z0-9_]"), "_")
-            .replace(Regex("_+"), "_")
+            .replace(nonAlnumRegex, "_")
+            .replace(multiUnderscoreRegex, "_")
             .trim('_')
         val prefixed = when {
             cleaned.isEmpty() -> "ic_custom"
@@ -38,12 +41,18 @@ object PreFlightSanitizer {
         icons: List<IconAssetEntity>,
         bindings: List<BindingRuleEntity>
     ): SanitizedPackPlan {
-        val usedNames = HashSet<String>()
+        val capacity = (icons.size * 2).coerceAtLeast(16)
+        val usedNames = HashSet<String>(capacity)
         var renamedCount = 0
-        val iconSafeMap = HashMap<String, String>()
+        val iconSafeMap = HashMap<String, String>(capacity)
 
         val sanitizedIcons = icons.map { icon ->
-            val base = sanitizeName(icon.sanitizedResName.ifBlank { icon.displayName })
+            val current = icon.sanitizedResName
+            val base = if (current.isNotBlank() && current.length <= 48 && current.all { it in 'a'..'z' || it in '0'..'9' || it == '_' } && !current[0].isDigit()) {
+                current
+            } else {
+                sanitizeName(current.ifBlank { icon.displayName })
+            }
             var candidate = base
             var suffix = 2
             while (usedNames.contains(candidate)) {
@@ -56,7 +65,7 @@ object PreFlightSanitizer {
             SanitizedIconEntry(icon, candidate)
         }
 
-        val seenComponents = HashSet<String>()
+        val seenComponents = HashSet<String>(bindings.size.coerceAtLeast(16))
         var duplicateRulesRemoved = 0
         val cleanBindings = mutableListOf<BindingRuleEntity>()
         for (rule in bindings.filter { it.isActive }) {

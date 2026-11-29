@@ -383,7 +383,7 @@ class IconCraftRepository(
         if (iconIds.isEmpty()) return
         val existing = mutableListOf<IconAssetEntity>()
         for (chunk in iconIds.chunked(500)) {
-            chunk.mapNotNullTo(existing) { dao.getIconById(it) }
+            existing.addAll(dao.getIconsByIds(chunk))
             dao.deleteBindingsByIconIds(projectId, chunk)
             dao.deleteIconsByIds(chunk)
         }
@@ -477,6 +477,27 @@ class IconCraftRepository(
 
     suspend fun replaceBindingsForProject(projectId: String, newBindings: List<BindingRuleEntity>) {
         dao.replaceBindingsForProject(projectId, newBindings)
+    }
+
+    suspend fun consolidateDatabaseAtomic(
+        projectId: String,
+        removedIcons: List<IconAssetEntity>,
+        survivingPaths: Set<String>,
+        changedIcons: List<IconAssetEntity>,
+        organizedBindings: List<BindingRuleEntity>,
+        updatedPacks: List<IconPackEntity>
+    ) {
+        dao.applyConsolidationTransaction(
+            projectId = projectId,
+            removedIconIds = removedIcons.map { it.iconId },
+            changedIcons = changedIcons,
+            organizedBindings = organizedBindings,
+            updatedPacks = updatedPacks
+        )
+        for (removed in removedIcons) {
+            val pathToDelete = removed.originalFilePath.takeIf { it.isNotBlank() && !survivingPaths.contains(it) }
+            fileVault.deleteIconFiles(projectId, removed.iconId, pathToDelete)
+        }
     }
 
     suspend fun captureSnapshot(projectId: String, description: String): WorkspaceSnapshot {

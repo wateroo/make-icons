@@ -74,6 +74,17 @@ data class WorkerProgressState(
     val lastExportResult: ExportResult? = null
 )
 
+data class ResourceScreenIndex(
+    val rulesByIcon: Map<String, List<BindingRuleEntity>> = emptyMap(),
+    val iconsByPack: Map<String?, List<IconAssetEntity>> = emptyMap(),
+    val bindingsByPack: Map<String?, List<BindingRuleEntity>> = emptyMap(),
+    val appsByPackage: Map<String, AppEntryEntity> = emptyMap(),
+    val mappedIconCount: Int = 0,
+    val activeRuleCount: Int = 0,
+    val candidateRuleCount: Int = 0,
+    val ungroupedIcons: List<IconAssetEntity> = emptyList()
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class ProjectViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -184,6 +195,50 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
     }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PreFlightReport())
+
+    val resourceIndex: StateFlow<ResourceScreenIndex> = combine(apps, icons, bindings) { appList, iconList, bindList ->
+        val rulesByIcon = bindList.groupBy { it.iconId }
+        val iconsByPack = iconList.groupBy { it.packId }
+        val bindingsByPack = bindList.groupBy { it.packId }
+        val appsByPackage = appList.associateBy { it.packageName.lowercase() }
+        var mappedIcons = 0
+        for (ic in iconList) {
+            if (!rulesByIcon[ic.iconId].isNullOrEmpty()) mappedIcons++
+        }
+        var activeRules = 0
+        var candidateRules = 0
+        for (rule in bindList) {
+            if (rule.isActive) activeRules++ else candidateRules++
+        }
+        val ungrouped = iconList.filter { it.packId.isNullOrBlank() }
+        ResourceScreenIndex(
+            rulesByIcon = rulesByIcon,
+            iconsByPack = iconsByPack,
+            bindingsByPack = bindingsByPack,
+            appsByPackage = appsByPackage,
+            mappedIconCount = mappedIcons,
+            activeRuleCount = activeRules,
+            candidateRuleCount = candidateRules,
+            ungroupedIcons = ungrouped
+        )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ResourceScreenIndex())
+
+    val packDiskBytes: StateFlow<Map<String, Long>> = combine(packs, icons) { packList, iconList ->
+        packList to iconList.size
+    }
+        .flatMapLatest { (packList, _) ->
+            kotlinx.coroutines.flow.flow {
+                val map = HashMap<String, Long>(packList.size * 2)
+                for (p in packList) {
+                    map[p.packId] = repository.fileVault.computeDirSizeBytes(p.localDirPath)
+                }
+                emit(map)
+            }
+        }
+        .flowOn(Dispatchers.IO)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     init {
         viewModelScope.launch {

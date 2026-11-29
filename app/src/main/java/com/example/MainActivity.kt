@@ -124,6 +124,8 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
     val resolvedAppMappings by viewModel.resolvedAppMappings.collectAsStateWithLifecycle()
     val consolidatedSummary by viewModel.consolidatedSummary.collectAsStateWithLifecycle()
     val consolidationState by viewModel.consolidationState.collectAsStateWithLifecycle()
+    val resourceIndex by viewModel.resourceIndex.collectAsStateWithLifecycle()
+    val packDiskBytes by viewModel.packDiskBytes.collectAsStateWithLifecycle()
     val importState by viewModel.importState.collectAsStateWithLifecycle()
     val exportState by viewModel.exportState.collectAsStateWithLifecycle()
     val preFlightReport by viewModel.preFlightReport.collectAsStateWithLifecycle()
@@ -377,6 +379,8 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
                                 importState = importState,
                                 consolidatedSummary = consolidatedSummary,
                                 consolidationState = consolidationState,
+                                resourceIndex = resourceIndex,
+                                packDiskBytes = packDiskBytes,
                                 onPickPackArchive = {
                                     importIconsLauncher.launch(
                                         arrayOf(

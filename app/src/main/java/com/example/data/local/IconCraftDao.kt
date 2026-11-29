@@ -79,8 +79,14 @@ interface IconCraftDao {
     @Query("SELECT * FROM icon_assets WHERE iconId = :iconId LIMIT 1")
     suspend fun getIconById(iconId: String): IconAssetEntity?
 
+    @Query("SELECT * FROM icon_assets WHERE iconId IN (:iconIds)")
+    suspend fun getIconsByIds(iconIds: List<String>): List<IconAssetEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertIcons(icons: List<IconAssetEntity>)
+
+    @Update
+    suspend fun updateIcons(icons: List<IconAssetEntity>)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertIcon(icon: IconAssetEntity)
@@ -163,8 +169,36 @@ interface IconCraftDao {
     @Transaction
     suspend fun replaceBindingsForProject(projectId: String, newBindings: List<BindingRuleEntity>) {
         clearBindingsForProject(projectId)
-        if (newBindings.isNotEmpty()) {
-            upsertBindings(newBindings)
+        for (chunk in newBindings.chunked(500)) {
+            upsertBindings(chunk)
+        }
+    }
+
+    @Transaction
+    suspend fun applyConsolidationTransaction(
+        projectId: String,
+        removedIconIds: List<String>,
+        changedIcons: List<IconAssetEntity>,
+        organizedBindings: List<BindingRuleEntity>,
+        updatedPacks: List<IconPackEntity>
+    ) {
+        if (removedIconIds.isNotEmpty()) {
+            for (chunk in removedIconIds.chunked(500)) {
+                deleteBindingsByIconIds(projectId, chunk)
+                deleteIconsByIds(chunk)
+            }
+        }
+        if (changedIcons.isNotEmpty()) {
+            for (chunk in changedIcons.chunked(500)) {
+                updateIcons(chunk)
+            }
+        }
+        clearBindingsForProject(projectId)
+        for (chunk in organizedBindings.chunked(500)) {
+            upsertBindings(chunk)
+        }
+        if (updatedPacks.isNotEmpty()) {
+            upsertPacks(updatedPacks)
         }
     }
 }

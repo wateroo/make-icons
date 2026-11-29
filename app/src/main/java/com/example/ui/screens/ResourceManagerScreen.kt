@@ -78,6 +78,7 @@ import com.example.data.local.IconPackEntity
 import com.example.data.model.CraftRecipe
 import com.example.engine.ConsolidatedPackSummary
 import com.example.ui.DuplicateCluster
+import com.example.ui.ResourceScreenIndex
 import com.example.ui.WorkerProgressState
 import com.example.ui.theme.TabularMetricLargeStyle
 import com.example.ui.theme.TabularNumberStyle
@@ -108,6 +109,8 @@ fun ResourceManagerScreen(
     importState: WorkerProgressState,
     consolidatedSummary: ConsolidatedPackSummary? = null,
     consolidationState: WorkerProgressState = WorkerProgressState(),
+    resourceIndex: ResourceScreenIndex? = null,
+    packDiskBytes: Map<String, Long> = emptyMap(),
     onPickPackArchive: () -> Unit,
     onPickSingleImage: () -> Unit,
     onConsolidateNow: () -> Unit = {},
@@ -143,17 +146,19 @@ fun ResourceManagerScreen(
     var localDuplicateClusters by remember { mutableStateOf<List<DuplicateCluster>?>(null) }
     val activeDuplicateClusters = if (onScanDuplicatesAsync != null) duplicateClusters else localDuplicateClusters
 
-    val rulesByIcon = remember(bindings) { bindings.groupBy { it.iconId } }
-    val appsByPackage = remember(apps) { apps.associateBy { it.packageName.lowercase() } }
-    val iconsByPack = remember(icons) { icons.groupBy { it.packId } }
-    val bindingsByPack = remember(bindings) { bindings.groupBy { it.packId } }
+    val rulesByIcon = resourceIndex?.rulesByIcon ?: remember(bindings) { bindings.groupBy { it.iconId } }
+    val appsByPackage = resourceIndex?.appsByPackage ?: remember(apps) { apps.associateBy { it.packageName.lowercase() } }
+    val iconsByPack = resourceIndex?.iconsByPack ?: remember(icons) { icons.groupBy { it.packId } }
+    val bindingsByPack = resourceIndex?.bindingsByPack ?: remember(bindings) { bindings.groupBy { it.packId } }
     val activeFilterPack = remember(packs, activePackFilterId) {
         activePackFilterId?.let { id -> packs.firstOrNull { it.packId == id } }
     }
 
-    val mappedIconCount = remember(icons, rulesByIcon) {
+    val mappedIconCount = resourceIndex?.mappedIconCount ?: remember(icons, rulesByIcon) {
         icons.count { (rulesByIcon[it.iconId]?.size ?: 0) > 0 }
     }
+    val activeRuleCount = resourceIndex?.activeRuleCount ?: remember(bindings) { bindings.count { it.isActive } }
+    val candidateRuleCount = resourceIndex?.candidateRuleCount ?: remember(bindings) { bindings.count { !it.isActive } }
 
     val filteredPacks = remember(packs, searchQuery) {
         val q = searchQuery.trim().lowercase()
@@ -163,28 +168,32 @@ fun ResourceManagerScreen(
         }
     }
 
-    val filteredIcons = remember(icons, searchQuery, filterTab, rulesByIcon, activePackFilterId) {
-        icons.filter { icon ->
-            val matchesPack = activePackFilterId == null || icon.packId == activePackFilterId
-            val iconRules = rulesByIcon[icon.iconId].orEmpty()
-            val matchesTab = when (filterTab) {
-                ResourceFilterTab.ALL -> true
-                ResourceFilterTab.MAPPED -> iconRules.isNotEmpty()
-                ResourceFilterTab.UNMAPPED -> iconRules.isEmpty()
-                ResourceFilterTab.IMPORTED -> icon.origin == "IMPORTED"
-                ResourceFilterTab.NATIVE_REDRAW -> icon.origin == "NATIVE_REDRAW"
-            }
+    val filteredIcons = remember(viewMode, icons, searchQuery, filterTab, rulesByIcon, activePackFilterId) {
+        if (viewMode == ResourceViewMode.PACKS) {
+            emptyList()
+        } else {
             val q = searchQuery.trim().lowercase()
-            val matchesQuery = q.isEmpty() ||
-                icon.displayName.lowercase().contains(q) ||
-                icon.sanitizedResName.lowercase().contains(q) ||
-                icon.sourcePackName.lowercase().contains(q) ||
-                iconRules.any { it.componentInfo.lowercase().contains(q) }
-            matchesPack && matchesTab && matchesQuery
+            icons.filter { icon ->
+                val matchesPack = activePackFilterId == null || icon.packId == activePackFilterId
+                val iconRules = rulesByIcon[icon.iconId].orEmpty()
+                val matchesTab = when (filterTab) {
+                    ResourceFilterTab.ALL -> true
+                    ResourceFilterTab.MAPPED -> iconRules.isNotEmpty()
+                    ResourceFilterTab.UNMAPPED -> iconRules.isEmpty()
+                    ResourceFilterTab.IMPORTED -> icon.origin == "IMPORTED"
+                    ResourceFilterTab.NATIVE_REDRAW -> icon.origin == "NATIVE_REDRAW"
+                }
+                val matchesQuery = q.isEmpty() ||
+                    icon.displayName.lowercase().contains(q) ||
+                    icon.sanitizedResName.lowercase().contains(q) ||
+                    icon.sourcePackName.lowercase().contains(q) ||
+                    iconRules.any { it.componentInfo.lowercase().contains(q) }
+                matchesPack && matchesTab && matchesQuery
+            }
         }
     }
 
-    val ungroupedIcons = remember(icons) { icons.filter { it.packId.isNullOrBlank() } }
+    val ungroupedIcons = resourceIndex?.ungroupedIcons ?: remember(icons) { icons.filter { it.packId.isNullOrBlank() } }
     val isMultiSelect = selectedIds.isNotEmpty()
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -450,8 +459,8 @@ fun ResourceManagerScreen(
                             ConsolidatedMasterPackCard(
                                 summary = consolidatedSummary,
                                 currentIconCount = icons.size,
-                                currentActiveRuleCount = bindings.count { it.isActive },
-                                currentCandidateRuleCount = bindings.count { !it.isActive },
+                                currentActiveRuleCount = activeRuleCount,
+                                currentCandidateRuleCount = candidateRuleCount,
                                 packCount = packs.size,
                                 isBusy = importState.isRunning || consolidationState.isRunning,
                                 onConsolidateNow = onConsolidateNow,
@@ -466,10 +475,9 @@ fun ResourceManagerScreen(
                         val packBindings = bindingsByPack[pack.packId].orEmpty()
                         val actualIconCount = if (packIcons.isNotEmpty()) packIcons.size else pack.iconCount
                         val actualMappingCount = if (packBindings.isNotEmpty()) packBindings.size else pack.mappingCount
-                        val activeMappingCount = packBindings.count { it.isActive }
-                        val sizeText = remember(pack.localDirPath, actualIconCount) {
-                            formatByteSize(computeDirBytes(pack.localDirPath))
-                        }
+                        val activeMappingCount = remember(packBindings) { packBindings.count { it.isActive } }
+                        val diskBytes = packDiskBytes[pack.packId]
+                        val sizeText = if (diskBytes != null) formatByteSize(diskBytes) else "计算中…"
                         PackGroupCard(
                             pack = pack,
                             iconCount = actualIconCount,
@@ -989,12 +997,6 @@ private fun PackGroupCard(
     }
 }
 
-private fun computeDirBytes(path: String): Long {
-    if (path.isBlank()) return 0L
-    val dir = File(path)
-    if (!dir.exists()) return 0L
-    return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
-}
 
 private fun formatByteSize(bytes: Long): String {
     return when {

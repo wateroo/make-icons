@@ -18,9 +18,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.BufferedWriter
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.OutputStreamWriter
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -284,44 +286,56 @@ object ConsolidationEngine {
                 if (rule.isActive == shouldBeActive) rule else rule.copy(isActive = shouldBeActive)
             }
 
-        // 4. Persist consolidated icons & rules to Room + remove duplicate files
+        // 4. Persist consolidated icons & rules atomically in ONE Room transaction + clean duplicate files
         onProgress(64, "正在同步去重后的数据到本地数据库…")
-        if (removedIds.isNotEmpty()) {
-            repository.deleteIcons(projectId, removedIds.toList())
+        val rawIconById = rawIcons.associateBy { it.iconId }
+        val survivingIds = normalizedSurvivingIcons.mapTo(HashSet(normalizedSurvivingIcons.size * 2)) { it.iconId }
+        val removedIcons = rawIcons.filter { !survivingIds.contains(it.iconId) }
+        val survivingPaths = normalizedSurvivingIcons.mapTo(HashSet(normalizedSurvivingIcons.size * 2)) { it.originalFilePath }
+        val changedIcons = normalizedSurvivingIcons.filter { icon ->
+            val orig = rawIconById[icon.iconId]
+            orig == null || orig != icon
         }
-        for (chunk in normalizedSurvivingIcons.chunked(250)) {
-            repository.upsertIcons(chunk)
-        }
-        repository.replaceBindingsForProject(projectId, organizedRules)
 
-        // Refresh pack group statistics post-deduplication
-        if (packs.isNotEmpty()) {
+        val updatedPacks = if (packs.isNotEmpty()) {
             val iconCountsByPack = normalizedSurvivingIcons.groupingBy { it.packId }.eachCount()
             val ruleCountsByPack = organizedRules.groupingBy { it.packId }.eachCount()
-            val updatedPacks = packs.map { pack ->
+            packs.map { pack ->
                 pack.copy(
                     iconCount = iconCountsByPack[pack.packId] ?: 0,
                     mappingCount = ruleCountsByPack[pack.packId] ?: 0
                 )
             }
-            repository.upsertPacks(updatedPacks)
-        }
+        } else emptyList()
 
-        // 5. Build complete consolidated master pack (appfilter.xml + drawable.xml + icon_pack.xml + mapping.json + icons/*.png)
+        repository.consolidateDatabaseAtomic(
+            projectId = projectId,
+            removedIcons = removedIcons,
+            survivingPaths = survivingPaths,
+            changedIcons = changedIcons,
+            organizedBindings = organizedRules,
+            updatedPacks = updatedPacks
+        )
+
+        // 5. Stream complete consolidated master pack manifests & icons (zero huge DOM/String OOM spikes)
+        onProgress(68, "正在生成汇总清单与配置文件…")
         val activeRules = organizedRules.filter { it.isActive }
         val candidateRulesCount = organizedRules.count { !it.isActive }
-        val iconResById = normalizedSurvivingIcons.associate { it.iconId to it.sanitizedResName }
-
-        val appfilterXml = buildConsolidatedAppFilterXml(activeRules, iconResById)
-        val drawableXml = ArscAndAxmlWriter.buildDrawableXml(normalizedSurvivingIcons.map { it.sanitizedResName })
-        val iconPackXml = ArscAndAxmlWriter.buildIconPackXml(normalizedSurvivingIcons.map { it.sanitizedResName })
-        val mappingJson = buildConsolidatedMappingJson(organizedRules, iconResById)
+        val iconResById = HashMap<String, String>(normalizedSurvivingIcons.size * 2)
+        for (icon in normalizedSurvivingIcons) {
+            iconResById[icon.iconId] = icon.sanitizedResName
+        }
 
         val consolidatedDir = fileVault.consolidatedDir(projectId)
-        File(consolidatedDir, "appfilter.xml").writeText(appfilterXml, Charsets.UTF_8)
-        File(consolidatedDir, "drawable.xml").writeText(drawableXml, Charsets.UTF_8)
-        File(consolidatedDir, "icon_pack.xml").writeText(iconPackXml, Charsets.UTF_8)
-        File(consolidatedDir, "mapping.json").writeText(mappingJson, Charsets.UTF_8)
+        val appfilterFile = File(consolidatedDir, "appfilter.xml")
+        val drawableFile = File(consolidatedDir, "drawable.xml")
+        val iconPackFile = File(consolidatedDir, "icon_pack.xml")
+        val mappingFile = File(consolidatedDir, "mapping.json")
+
+        writeConsolidatedAppFilterFile(appfilterFile, activeRules, iconResById)
+        writeDrawableXmlFile(drawableFile, normalizedSurvivingIcons)
+        writeIconPackXmlFile(iconPackFile, normalizedSurvivingIcons)
+        writeConsolidatedMappingJsonFile(mappingFile, organizedRules, iconResById)
 
         val outZipName = "${PreFlightSanitizer.sanitizeName(project.name)}_汇总完整包.zip"
         val outZipFile = File(fileVault.exportsDir(), outZipName)
@@ -351,19 +365,19 @@ object ConsolidationEngine {
             zipSizeBytes = 0L
         )
         val reportJson = provisionalSummary.toJson()
-        File(consolidatedDir, REPORT_FILE_NAME).writeText(reportJson, Charsets.UTF_8)
+        val reportFile = File(consolidatedDir, REPORT_FILE_NAME).apply { writeText(reportJson, Charsets.UTF_8) }
 
         val totalExport = normalizedSurvivingIcons.size.coerceAtLeast(1)
         val exportCounter = AtomicInteger(0)
 
         ZipOutputStream(BufferedOutputStream(FileOutputStream(outZipFile), 65536)).use { zos ->
-            writeTextEntry(zos, "appfilter.xml", appfilterXml)
-            writeTextEntry(zos, "drawable.xml", drawableXml)
-            writeTextEntry(zos, "icon_pack.xml", iconPackXml)
-            writeTextEntry(zos, "mapping.json", mappingJson)
-            writeTextEntry(zos, REPORT_FILE_NAME, reportJson)
+            copyFileEntry(zos, "appfilter.xml", appfilterFile)
+            copyFileEntry(zos, "drawable.xml", drawableFile)
+            copyFileEntry(zos, "icon_pack.xml", iconPackFile)
+            copyFileEntry(zos, "mapping.json", mappingFile)
+            copyFileEntry(zos, REPORT_FILE_NAME, reportFile)
 
-            for (batch in normalizedSurvivingIcons.chunked(32)) {
+            for (batch in normalizedSurvivingIcons.chunked(16)) {
                 val loadedBytes = coroutineScope {
                     batch.map { icon ->
                         async(worker) {
@@ -402,52 +416,109 @@ object ConsolidationEngine {
         finalSummary
     }
 
-    private fun buildConsolidatedAppFilterXml(
+    private fun writeConsolidatedAppFilterFile(
+        outFile: File,
         activeRules: List<BindingRuleEntity>,
         iconResById: Map<String, String>
-    ): String = buildString {
-        appendLine("""<?xml version="1.0" encoding="utf-8"?>""")
-        appendLine("<resources>")
-        val seenComponents = HashSet<String>()
-        for (rule in activeRules) {
-            val drawable = iconResById[rule.iconId] ?: continue
-            if (!seenComponents.add(rule.componentInfo)) continue
-            val comp = escapeXml(rule.componentInfo)
-            val draw = escapeXml(drawable)
-            if (rule.isDynamicCalendar) {
-                appendLine("""    <calendar component="$comp" prefix="${draw}_" />""")
-            } else {
-                appendLine("""    <item component="$comp" drawable="$draw" />""")
+    ) {
+        BufferedWriter(OutputStreamWriter(FileOutputStream(outFile), Charsets.UTF_8), 65536).use { w ->
+            w.write("""<?xml version="1.0" encoding="utf-8"?>""")
+            w.newLine()
+            w.write("<resources>")
+            w.newLine()
+            val seenComponents = HashSet<String>(activeRules.size * 2)
+            for (rule in activeRules) {
+                val drawable = iconResById[rule.iconId] ?: continue
+                if (!seenComponents.add(rule.componentInfo)) continue
+                val comp = escapeXml(rule.componentInfo)
+                val draw = escapeXml(drawable)
+                if (rule.isDynamicCalendar) {
+                    w.write("""    <calendar component="$comp" prefix="${draw}_" />""")
+                } else {
+                    w.write("""    <item component="$comp" drawable="$draw" />""")
+                }
+                w.newLine()
             }
+            w.write("</resources>")
+            w.newLine()
         }
-        appendLine("</resources>")
     }
 
-    private fun buildConsolidatedMappingJson(
+    private fun writeDrawableXmlFile(outFile: File, icons: List<IconAssetEntity>) {
+        BufferedWriter(OutputStreamWriter(FileOutputStream(outFile), Charsets.UTF_8), 65536).use { w ->
+            w.write("""<?xml version="1.0" encoding="utf-8"?>""")
+            w.newLine()
+            w.write("<resources>")
+            w.newLine()
+            w.write("""    <version>1</version>""")
+            w.newLine()
+            w.write("""    <category title="All Icons" />""")
+            w.newLine()
+            for (icon in icons) {
+                w.write("""    <item drawable="${escapeXml(icon.sanitizedResName)}" />""")
+                w.newLine()
+            }
+            w.write("</resources>")
+            w.newLine()
+        }
+    }
+
+    private fun writeIconPackXmlFile(outFile: File, icons: List<IconAssetEntity>) {
+        BufferedWriter(OutputStreamWriter(FileOutputStream(outFile), Charsets.UTF_8), 65536).use { w ->
+            w.write("""<?xml version="1.0" encoding="utf-8"?>""")
+            w.newLine()
+            w.write("<resources>")
+            w.newLine()
+            w.write("""    <string-array name="icon_pack">""")
+            w.newLine()
+            for (icon in icons) {
+                w.write("""        <item>${escapeXml(icon.sanitizedResName)}</item>""")
+                w.newLine()
+            }
+            w.write("""    </string-array>""")
+            w.newLine()
+            w.write("</resources>")
+            w.newLine()
+        }
+    }
+
+    private fun writeConsolidatedMappingJsonFile(
+        outFile: File,
         organizedRules: List<BindingRuleEntity>,
         iconResById: Map<String, String>
-    ): String {
-        val arr = JSONArray()
-        for (rule in organizedRules) {
-            val drawable = iconResById[rule.iconId] ?: continue
-            arr.put(
-                JSONObject().apply {
-                    put("componentInfo", rule.componentInfo)
-                    put("packageName", rule.packageName)
-                    put("drawable", drawable)
-                    put("iconId", rule.iconId)
-                    put("isDynamicCalendar", rule.isDynamicCalendar)
-                    put("isActive", rule.isActive)
-                    put("sourcePackName", rule.sourcePackName)
+    ) {
+        BufferedWriter(OutputStreamWriter(FileOutputStream(outFile), Charsets.UTF_8), 65536).use { w ->
+            w.write("[")
+            w.newLine()
+            var first = true
+            for (rule in organizedRules) {
+                val drawable = iconResById[rule.iconId] ?: continue
+                if (!first) {
+                    w.write(",")
+                    w.newLine()
                 }
-            )
+                first = false
+                w.write("  {")
+                w.write("\"componentInfo\":${JSONObject.quote(rule.componentInfo)},")
+                w.write("\"packageName\":${JSONObject.quote(rule.packageName)},")
+                w.write("\"drawable\":${JSONObject.quote(drawable)},")
+                w.write("\"iconId\":${JSONObject.quote(rule.iconId)},")
+                w.write("\"isDynamicCalendar\":${rule.isDynamicCalendar},")
+                w.write("\"isActive\":${rule.isActive},")
+                w.write("\"sourcePackName\":${JSONObject.quote(rule.sourcePackName)}")
+                w.write("}")
+            }
+            w.newLine()
+            w.write("]")
+            w.newLine()
         }
-        return arr.toString(2)
     }
 
-    private fun writeTextEntry(zos: ZipOutputStream, name: String, content: String) {
-        zos.putNextEntry(ZipEntry(name))
-        zos.write(content.toByteArray(Charsets.UTF_8))
+    private fun copyFileEntry(zos: ZipOutputStream, entryName: String, file: File) {
+        zos.putNextEntry(ZipEntry(entryName))
+        BufferedInputStream(FileInputStream(file), 32768).use { ins ->
+            ins.copyTo(zos, 32768)
+        }
         zos.closeEntry()
     }
 

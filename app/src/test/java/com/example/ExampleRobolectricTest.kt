@@ -702,4 +702,117 @@ class ExampleRobolectricTest {
             db.close()
         }
     }
+
+    @Test
+    fun `large scale atomic consolidation handles over 3000 icons and 2500 rules without SQLite overflow`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val fileVault = FileVault(context)
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.example.data.local.IconCraftDatabase::class.java
+        ).allowMainThreadQueries().build()
+
+        try {
+            val repo = com.example.data.repository.IconCraftRepository(context, db.iconCraftDao(), fileVault)
+            kotlinx.coroutines.runBlocking {
+                val proj = ProjectEntity(
+                    projectId = "p_large_scale",
+                    name = "LargeScalePack",
+                    packageName = "com.iconcraft.pack.largescale",
+                    versionCode = 1,
+                    versionName = "1.0.0",
+                    author = "Tester",
+                    exportResolutionPx = 192,
+                    globalCraftRecipeJson = CraftPresets.FLYME_ALIVE.toJson()
+                )
+                repo.updateProject(proj)
+
+                val dummyPngFile = File(fileVault.projectIconsDir("p_large_scale"), "shared_dummy.png").apply {
+                    writeBytes(byteArrayOf(1, 2, 3, 4))
+                }
+                val thumbFile = File(fileVault.projectThumbsDir("p_large_scale"), "shared_thumb.png").apply {
+                    writeBytes(byteArrayOf(1, 2, 3, 4))
+                }
+
+                // 3,200 icons: 1,600 unique sha256 + 1,600 exact duplicates (> 999 SQLite parameter limit)
+                val icons = ArrayList<IconAssetEntity>(3200)
+                val bindings = ArrayList<BindingRuleEntity>(3200)
+                for (i in 0 until 1600) {
+                    val uniqueId = "u_$i"
+                    val dupId = "d_$i"
+                    val sha = "sha_unique_$i"
+                    val dHash = (0x1111_2222_3333_4444L + i * 0x101_0101L)
+                    icons.add(
+                        IconAssetEntity(
+                            iconId = uniqueId,
+                            projectId = "p_large_scale",
+                            sanitizedResName = "ic_app_$i",
+                            displayName = "App $i",
+                            originalFilePath = dummyPngFile.absolutePath,
+                            thumbCacheKey = thumbFile.absolutePath,
+                            sha256 = sha,
+                            dHash = dHash,
+                            width = 512,
+                            height = 512
+                        )
+                    )
+                    icons.add(
+                        IconAssetEntity(
+                            iconId = dupId,
+                            projectId = "p_large_scale",
+                            sanitizedResName = "ic_app_dup_$i",
+                            displayName = "App Dup $i",
+                            originalFilePath = dummyPngFile.absolutePath,
+                            thumbCacheKey = thumbFile.absolutePath,
+                            sha256 = sha,
+                            dHash = dHash,
+                            width = 256,
+                            height = 256
+                        )
+                    )
+                    val comp = "ComponentInfo{com.demo.app$i/.Main}"
+                    bindings.add(
+                        BindingRuleEntity(
+                            ruleId = "ru_$i",
+                            projectId = "p_large_scale",
+                            iconId = uniqueId,
+                            componentInfo = comp,
+                            packageName = "com.demo.app$i",
+                            isActive = true
+                        )
+                    )
+                    bindings.add(
+                        BindingRuleEntity(
+                            ruleId = "rd_$i",
+                            projectId = "p_large_scale",
+                            iconId = dupId,
+                            componentInfo = comp,
+                            packageName = "com.demo.app$i",
+                            isActive = false
+                        )
+                    )
+                }
+
+                for (chunk in icons.chunked(500)) {
+                    repo.upsertIcons(chunk)
+                }
+                for (chunk in bindings.chunked(500)) {
+                    repo.upsertBindings(chunk)
+                }
+
+                val summary = ConsolidationEngine.consolidateAndBuildMasterPackSuspend(proj, repo)
+                assertEquals(3200, summary.originalIconCount)
+                assertEquals(1600, summary.finalIconCount)
+                assertEquals(1600, summary.duplicateIconsRemoved)
+                assertEquals(3200, summary.originalRuleCount)
+                assertEquals(1600, summary.finalActiveRuleCount)
+                assertEquals(1600, summary.duplicateRulesRemoved)
+                assertEquals(1600, repo.getIcons("p_large_scale").size)
+                assertEquals(1600, repo.getBindings("p_large_scale").size)
+                assertTrue(File(summary.zipFilePath).exists())
+            }
+        } finally {
+            db.close()
+        }
+    }
 }
