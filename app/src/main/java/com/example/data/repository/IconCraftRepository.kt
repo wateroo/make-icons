@@ -346,13 +346,13 @@ class IconCraftRepository(
     suspend fun deletePackGroup(projectId: String, packId: String) = withContext(Dispatchers.IO) {
         val pack = dao.getPackById(packId)
         val packIcons = dao.getIconsByPack(projectId, packId)
-        dao.deleteBindingsByPackId(projectId, packId)
+        val iconIds = packIcons.map { it.iconId }
+        dao.deletePackGroupTransaction(projectId, packId, iconIds)
         if (packIcons.isNotEmpty()) {
-            deleteBindingsByIconIds(projectId, packIcons.map { it.iconId })
-            dao.deleteIconsByPackId(projectId, packId)
-            packIcons.forEach { fileVault.deleteIconFiles(projectId, it.iconId, it.originalFilePath) }
+            for (icon in packIcons) {
+                fileVault.deleteIconFiles(projectId, icon.iconId, icon.originalFilePath)
+            }
         }
-        dao.deletePackById(packId)
         if (pack != null) {
             fileVault.deletePackDir(pack.localDirPath)
         }

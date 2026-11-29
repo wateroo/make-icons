@@ -201,4 +201,17 @@ interface IconCraftDao {
             upsertPacks(updatedPacks)
         }
     }
+
+    @Transaction
+    suspend fun deletePackGroupTransaction(projectId: String, packId: String, iconIds: List<String>) {
+        deleteBindingsByPackId(projectId, packId)
+        if (iconIds.isNotEmpty()) {
+            for (chunk in iconIds.chunked(500)) {
+                deleteBindingsByIconIds(projectId, chunk)
+                deleteIconsByIds(chunk)
+            }
+        }
+        deleteIconsByPackId(projectId, packId)
+        deletePackById(packId)
+    }
 }
