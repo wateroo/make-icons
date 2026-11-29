@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.ViewList
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -107,6 +108,10 @@ fun ResourceManagerScreen(
     onExportPackGroup: (String) -> Unit,
     onDeletePackGroup: (String) -> Unit,
     onFindDuplicates: () -> List<DuplicateCluster>,
+    duplicateClusters: List<DuplicateCluster>? = null,
+    isScanningDuplicates: Boolean = false,
+    onScanDuplicatesAsync: (() -> Unit)? = null,
+    onDismissDuplicates: (() -> Unit)? = null,
     onMergeDuplicateCluster: (DuplicateCluster) -> Unit,
     onMergeAllDuplicates: () -> Unit,
     onRenameAsset: (iconId: String, displayName: String, resName: String) -> Unit,
@@ -126,7 +131,8 @@ fun ResourceManagerScreen(
     var pendingDeletePack by remember { mutableStateOf<IconPackEntity?>(null) }
     var selectedIds by remember { mutableStateOf(setOf<String>()) }
     var inspectingIconId by remember { mutableStateOf<String?>(null) }
-    var duplicateClusters by remember { mutableStateOf<List<DuplicateCluster>?>(null) }
+    var localDuplicateClusters by remember { mutableStateOf<List<DuplicateCluster>?>(null) }
+    val activeDuplicateClusters = if (onScanDuplicatesAsync != null) duplicateClusters else localDuplicateClusters
 
     val rulesByIcon = remember(bindings) { bindings.groupBy { it.iconId } }
     val appsByPackage = remember(apps) { apps.associateBy { it.packageName.lowercase() } }
@@ -350,10 +356,18 @@ fun ResourceManagerScreen(
                         .testTag("resource_search_input")
                 )
                 IconButton(
-                    onClick = { duplicateClusters = onFindDuplicates() },
+                    onClick = {
+                        if (onScanDuplicatesAsync != null) onScanDuplicatesAsync()
+                        else localDuplicateClusters = onFindDuplicates()
+                    },
+                    enabled = !isScanningDuplicates,
                     modifier = Modifier.testTag("resource_deduplicate_button")
                 ) {
-                    Icon(Icons.Default.CleaningServices, contentDescription = "智能去重")
+                    if (isScanningDuplicates) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Default.CleaningServices, contentDescription = "智能去重")
+                    }
                 }
             }
         }
@@ -755,10 +769,14 @@ fun ResourceManagerScreen(
         )
     }
 
-    val clusters = duplicateClusters
+    val clusters = activeDuplicateClusters
     if (clusters != null) {
+        val closeDuplicatesDialog: () -> Unit = {
+            if (onScanDuplicatesAsync != null) onDismissDuplicates?.invoke()
+            else localDuplicateClusters = null
+        }
         AlertDialog(
-            onDismissRequest = { duplicateClusters = null },
+            onDismissRequest = closeDuplicatesDialog,
             title = { Text("智能去重扫描结果（精确与视觉相似）") },
             text = {
                 if (clusters.isEmpty()) {
@@ -797,7 +815,9 @@ fun ResourceManagerScreen(
                                 }
                                 TextButton(onClick = {
                                     onMergeDuplicateCluster(cluster)
-                                    duplicateClusters = onFindDuplicates()
+                                    if (onScanDuplicatesAsync == null) {
+                                        localDuplicateClusters = onFindDuplicates()
+                                    }
                                 }) {
                                     Text("合并")
                                 }
@@ -810,14 +830,14 @@ fun ResourceManagerScreen(
                 if (clusters.isNotEmpty()) {
                     TextButton(onClick = {
                         onMergeAllDuplicates()
-                        duplicateClusters = null
+                        closeDuplicatesDialog()
                     }) {
                         Text("一键全部合并", fontWeight = FontWeight.Bold)
                     }
                 }
             },
             dismissButton = {
-                TextButton(onClick = { duplicateClusters = null }) { Text("关闭") }
+                TextButton(onClick = closeDuplicatesDialog) { Text("关闭") }
             }
         )
     }

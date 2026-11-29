@@ -14,10 +14,12 @@ import com.example.data.model.CraftPresets
 import com.example.data.model.ExportFormat
 import com.example.engine.CraftRenderEngine
 import com.example.engine.ExternalApkResourceResolver
+import com.example.engine.PackExportGenerators
 import com.example.engine.PreFlightSanitizer
 import com.example.engine.ProjectArchiveEngine
 import com.example.engine.SmartMatcherEngine
 import com.example.engine.StreamingApkPackager
+import com.example.ui.ProjectViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -422,5 +424,115 @@ class ExampleRobolectricTest {
         } finally {
             db.close()
         }
+    }
+
+    @Test
+    fun `parallel chunked import and multi-format export handle multi-batch workloads without collisions`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val fileVault = FileVault(context)
+
+        val pngBytes = ByteArrayOutputStream().use { out ->
+            val b = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.RED) }
+            b.compress(Bitmap.CompressFormat.PNG, 100, out)
+            b.recycle()
+            out.toByteArray()
+        }
+
+        // Build a ZIP with 65 icons (> 48 batch size) to exercise multi-threaded batching & unique filename pre-allocation
+        val count = 65
+        val bigZip = File(fileVault.tempBuildDir(), "parallel_batch_pack.zip")
+        ZipOutputStream(FileOutputStream(bigZip)).use { zos ->
+            val xmlBuilder = StringBuilder("<resources>\n")
+            for (i in 1..count) {
+                val resName = "ic_app_$i"
+                xmlBuilder.append("""<item component="ComponentInfo{com.demo.app$i/.Main}" drawable="$resName" />""").append('\n')
+                zos.putNextEntry(ZipEntry("res/drawable-nodpi/$resName.png"))
+                zos.write(pngBytes)
+                zos.closeEntry()
+            }
+            xmlBuilder.append("</resources>")
+            zos.putNextEntry(ZipEntry("assets/appfilter.xml"))
+            zos.write(xmlBuilder.toString().toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+        }
+
+        val imported = ProjectArchiveEngine.importExternalArchiveFile(
+            archiveFile = bigZip,
+            projectId = "p_parallel",
+            isApkHint = false,
+            fileVault = fileVault,
+            existingApps = emptyList(),
+            packDisplayName = "ParallelPack65.zip"
+        ) { _, _ -> }
+        bigZip.delete()
+
+        assertEquals(count, imported.icons.size)
+        assertEquals(count, imported.bindings.size)
+        assertEquals(count, imported.icons.map { it.originalFilePath }.toSet().size)
+        assertTrue(imported.icons.all { it.sourcePackName == "ParallelPack65.zip" && File(it.originalFilePath).exists() })
+        assertTrue(imported.bindings.all { it.sourcePackName == "ParallelPack65.zip" && it.isActive })
+
+        // Parallel export across 30 icons (> 24 export batch size) for APK, Standard ZIP, and Flyme MTZ
+        val project = ProjectEntity(
+            projectId = "p_parallel",
+            name = "Parallel Export",
+            packageName = "com.iconcraft.pack.parallel",
+            versionCode = 2,
+            versionName = "1.0.2",
+            author = "Tester",
+            exportResolutionPx = 128,
+            globalCraftRecipeJson = CraftPresets.FLYME_ALIVE.toJson()
+        )
+        val subsetIcons = imported.icons.take(30)
+        val subsetIds = subsetIcons.map { it.iconId }.toSet()
+        val subsetBindings = imported.bindings.filter { subsetIds.contains(it.iconId) }
+        val plan = PreFlightSanitizer.buildPlan(project, subsetIcons, subsetBindings)
+
+        val (apkFile, _) = StreamingApkPackager.buildSignedApk(project, plan, fileVault) { _, _ -> }
+        assertTrue(apkFile.exists())
+        ZipFile(apkFile).use { zf ->
+            for (item in plan.icons) {
+                assertNotNull(zf.getEntry("res/drawable-nodpi/${item.safeResName}.png"))
+            }
+        }
+
+        val (stdZip, _) = PackExportGenerators.buildStandardZip(project, plan, fileVault) { _, _ -> }
+        assertTrue(stdZip.exists())
+        ZipFile(stdZip).use { zf ->
+            assertNotNull(zf.getEntry("appfilter.xml"))
+            assertEquals(30, zf.entries().asSequence().count { it.name.startsWith("icons/ic_app_") && it.name.endsWith(".png") })
+        }
+
+        val (mtzFile, _) = PackExportGenerators.buildFlymeMtz(project, plan, fileVault) { _, _ -> }
+        assertTrue(mtzFile.exists())
+        ZipFile(mtzFile).use { zf ->
+            assertNotNull(zf.getEntry("description.xml"))
+            assertEquals(30, zf.entries().asSequence().count { it.name.startsWith("icons/") && it.name.endsWith(".png") })
+            assertEquals(30, zf.entries().asSequence().count { it.name.startsWith("com.meizu.flyme.launcher/res/drawable-xxhdpi/") && it.name.endsWith(".png") })
+        }
+    }
+
+    @Test
+    fun `fast duplicate cluster detection groups exact sha256 and near dHash within hamming 5`() {
+        val icons = listOf(
+            // Exact SHA-256 pair (different sizes so primary is 512x512)
+            IconAssetEntity("a1", "p", "ic_a1", "A1", "", "", "same_sha", 0x0000_0000_0000_0000L, 256, 256),
+            IconAssetEntity("a2", "p", "ic_a2", "A2", "", "", "same_sha", 0x0000_0000_0000_0000L, 512, 512),
+            // Visual near-duplicate pair (Hamming distance = 3 <= 5, distinct SHA-256)
+            IconAssetEntity("b1", "p", "ic_b1", "B1", "", "", "sha_b1", 0x1234_5678_9ABC_DEF0L, 512, 512),
+            IconAssetEntity("b2", "p", "ic_b2", "B2", "", "", "sha_b2", 0x1234_5678_9ABC_DEF0L xor 0x0007L, 256, 256),
+            // Distinct icon (Hamming distance > 5 across all bands)
+            IconAssetEntity("c1", "p", "ic_c1", "C1", "", "", "sha_c1", -1L, 512, 512)
+        )
+
+        val clusters = ProjectViewModel.computeDuplicateClusters(icons)
+        assertEquals(2, clusters.size)
+        val exactCluster = clusters.first { it.matchType == "文件完全一致" }
+        assertEquals("a2", exactCluster.primaryIcon.iconId)
+        assertEquals(listOf("a1"), exactCluster.duplicates.map { it.iconId })
+
+        val visualCluster = clusters.first { it.matchType == "视觉内容相似" }
+        assertEquals("b1", visualCluster.primaryIcon.iconId)
+        assertEquals(listOf("b2"), visualCluster.duplicates.map { it.iconId })
     }
 }

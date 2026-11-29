@@ -22,6 +22,7 @@ import kotlin.math.min
  */
 class ExternalApkResourceResolver(private val zipFile: ZipFile) {
 
+    private val zipLock = Any()
     private val resourceEntries = HashMap<Int, ResolvedResEntry>()
     private val entryPathToName = HashMap<String, String>()
 
@@ -168,8 +169,10 @@ class ExternalApkResourceResolver(private val zipFile: ZipFile) {
 
     fun decodeDrawableToBitmap(zipPath: String, targetSize: Int = 512, depth: Int = 0): Bitmap? {
         if (depth > 5) return null
-        val entry = zipFile.getEntry(zipPath) ?: return null
-        val bytes = zipFile.getInputStream(entry).use { it.readBytes() }
+        val bytes = synchronized(zipLock) {
+            val entry = zipFile.getEntry(zipPath) ?: return null
+            zipFile.getInputStream(entry).use { it.readBytes() }
+        }
         val lower = zipPath.lowercase()
         if (lower.endsWith(".png") || lower.endsWith(".webp") || lower.endsWith(".jpg")) {
             return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)

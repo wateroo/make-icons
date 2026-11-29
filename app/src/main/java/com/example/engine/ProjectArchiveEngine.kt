@@ -10,21 +10,35 @@ import com.example.data.local.FileVault
 import com.example.data.local.IconAssetEntity
 import com.example.data.local.IconPackEntity
 import com.example.data.local.ProjectEntity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 /**
  * Handles exporting and importing full .iconcraft.zip project archives, per-pack grouped exports,
- * as well as full-scale streaming imports from external .apk, .zip (图标包maker), .mtz, .png, and .svg files.
+ * as well as full-scale multi-threaded streaming imports from external .apk, .zip, .mtz, .png, and .svg files.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 object ProjectArchiveEngine {
+
+    private val workerConcurrency: Int
+        get() = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+
+    private fun parallelWorkerDispatcher() =
+        Dispatchers.Default.limitedParallelism(workerConcurrency)
 
     data class ImportedPackResult(
         val pack: IconPackEntity,
@@ -352,10 +366,36 @@ object ProjectArchiveEngine {
     }
 
     /**
-     * Imports external .apk / .zip / .mtz / .png / .svg icon assets into per-pack local folders,
-     * keeping all package-to-icon mappings across packs with auto-first activation.
+     * Imports external .apk / .zip / .mtz / .png / .svg icon assets into per-pack local folders
+     * using bounded multi-threaded batching, keeping all package-to-icon mappings with auto-first activation.
      */
     fun importExternalResourceFile(
+        context: Context,
+        projectId: String,
+        uri: Uri,
+        displayFileName: String,
+        fileVault: FileVault,
+        existingApps: List<AppEntryEntity> = emptyList(),
+        activeComponents: MutableSet<String> = mutableSetOf(),
+        activePackages: MutableSet<String> = mutableSetOf(),
+        onChunkReady: ((List<IconAssetEntity>, List<BindingRuleEntity>) -> Unit)? = null,
+        onProgress: (Int, String) -> Unit
+    ): ImportedPackResult = runBlocking(Dispatchers.IO) {
+        importExternalResourceFileSuspend(
+            context = context,
+            projectId = projectId,
+            uri = uri,
+            displayFileName = displayFileName,
+            fileVault = fileVault,
+            existingApps = existingApps,
+            activeComponents = activeComponents,
+            activePackages = activePackages,
+            onChunkReady = onChunkReady,
+            onProgress = onProgress
+        )
+    }
+
+    suspend fun importExternalResourceFileSuspend(
         context: Context,
         projectId: String,
         uri: Uri,
@@ -474,7 +514,7 @@ object ProjectArchiveEngine {
                 try {
                     if (tempFile.exists() && isZipSignature(tempFile)) {
                         val isApk = lower.endsWith(".apk")
-                        val result = importExternalArchiveFile(
+                        val result = importExternalArchiveFileSuspend(
                             archiveFile = tempFile,
                             projectId = projectId,
                             isApkHint = isApk,
@@ -561,7 +601,47 @@ object ProjectArchiveEngine {
         val isDynamicCalendar: Boolean
     )
 
+    private data class PreparedArchiveEntry(
+        val lookupBase: String,
+        val safeFileName: String,
+        val entryPath: String,
+        val isSvg: Boolean,
+        val isApkXml: Boolean,
+        val rawBytes: ByteArray?,
+        val svgText: String?
+    )
+
     fun importExternalArchiveFile(
+        archiveFile: File,
+        projectId: String,
+        isApkHint: Boolean,
+        fileVault: FileVault,
+        existingApps: List<AppEntryEntity> = emptyList(),
+        packId: String = UUID.randomUUID().toString(),
+        packDisplayName: String = archiveFile.name,
+        packFolderSlug: String = "${PreFlightSanitizer.sanitizeName(packDisplayName.substringBeforeLast('.'))}_${packId.take(6)}",
+        activeComponents: MutableSet<String> = mutableSetOf(),
+        activePackages: MutableSet<String> = mutableSetOf(),
+        onChunkReady: ((List<IconAssetEntity>, List<BindingRuleEntity>) -> Unit)? = null,
+        onProgress: (Int, String) -> Unit
+    ): ImportedPackResult = runBlocking(Dispatchers.Default) {
+        importExternalArchiveFileSuspend(
+            archiveFile = archiveFile,
+            projectId = projectId,
+            isApkHint = isApkHint,
+            fileVault = fileVault,
+            existingApps = existingApps,
+            packId = packId,
+            packDisplayName = packDisplayName,
+            packFolderSlug = packFolderSlug,
+            activeComponents = activeComponents,
+            activePackages = activePackages,
+            onChunkReady = onChunkReady,
+            onProgress = onProgress
+        )
+    }
+
+    suspend fun importExternalArchiveFileSuspend(
         archiveFile: File,
         projectId: String,
         isApkHint: Boolean,
@@ -581,6 +661,9 @@ object ProjectArchiveEngine {
         val chunkBindings = mutableListOf<BindingRuleEntity>()
 
         val packDir = fileVault.packDir(projectId, packFolderSlug)
+        fileVault.packIconsDir(projectId, packFolderSlug)
+        fileVault.projectThumbsDir(projectId)
+
         var detectedSourceType = when {
             isApkHint || packDisplayName.lowercase().endsWith(".apk") -> "APK"
             packDisplayName.lowercase().endsWith(".mtz") -> "MTZ"
@@ -595,27 +678,44 @@ object ProjectArchiveEngine {
 
             // 1. Collect package <-> drawable mappings from appfilter.xml (plain + binary AXML) and mapping.json
             val appfilterMap = HashMap<String, MutableList<ParsedMappingTarget>>()
-            val calendarPrefixes = mutableListOf<Pair<String, String>>() // prefixLower -> componentInfo
+            val calendarPrefixes = mutableListOf<Pair<String, String>>()
 
-            entries.filter { !it.isDirectory && it.name.substringAfterLast('/').contains("appfilter", true) && it.name.endsWith(".xml", true) }
-                .forEach { afEntry ->
-                    val afBytes = zip.getInputStream(afEntry).use { it.readBytes() }
-                    if (afBytes.size >= 4 && afBytes[0] == 0x03.toByte() && afBytes[1] == 0x00.toByte()) {
-                        BinaryXmlDecoder.decodeAppFilterItems(afBytes).forEach { item ->
-                            val key = item.drawableName.lowercase()
-                            appfilterMap.getOrPut(key) { mutableListOf() }
-                                .add(ParsedMappingTarget(item.componentInfo, item.isDynamicCalendar))
-                            if (item.isDynamicCalendar) {
-                                calendarPrefixes.add(key to item.componentInfo)
+            val afRawEntries = entries
+                .filter { !it.isDirectory && it.name.substringAfterLast('/').contains("appfilter", true) && it.name.endsWith(".xml", true) }
+                .map { afEntry -> zip.getInputStream(afEntry).use { it.readBytes() } }
+
+            if (afRawEntries.isNotEmpty()) {
+                val worker = parallelWorkerDispatcher()
+                val parsedLists = coroutineScope {
+                    afRawEntries.map { afBytes ->
+                        async(worker) {
+                            val localTargets = mutableListOf<Pair<String, ParsedMappingTarget>>()
+                            val localCal = mutableListOf<Pair<String, String>>()
+                            if (afBytes.size >= 4 && afBytes[0] == 0x03.toByte() && afBytes[1] == 0x00.toByte()) {
+                                BinaryXmlDecoder.decodeAppFilterItems(afBytes).forEach { item ->
+                                    val key = item.drawableName.lowercase()
+                                    localTargets.add(key to ParsedMappingTarget(item.componentInfo, item.isDynamicCalendar))
+                                    if (item.isDynamicCalendar) localCal.add(key to item.componentInfo)
+                                }
+                            } else {
+                                val text = afBytes.toString(Charsets.UTF_8)
+                                if (text.contains("<item", true) || text.contains("<calendar", true)) {
+                                    val tempMap = HashMap<String, MutableList<ParsedMappingTarget>>()
+                                    parsePlainAppFilterToMap(text, tempMap, localCal)
+                                    tempMap.forEach { (k, list) ->
+                                        list.forEach { localTargets.add(k to it) }
+                                    }
+                                }
                             }
+                            localTargets to localCal
                         }
-                    } else {
-                        val text = afBytes.toString(Charsets.UTF_8)
-                        if (text.contains("<item", true) || text.contains("<calendar", true)) {
-                            parsePlainAppFilterToMap(text, appfilterMap, calendarPrefixes)
-                        }
-                    }
+                    }.awaitAll()
                 }
+                parsedLists.forEach { (targets, cals) ->
+                    targets.forEach { (k, t) -> appfilterMap.getOrPut(k) { mutableListOf() }.add(t) }
+                    calendarPrefixes.addAll(cals)
+                }
+            }
 
             entries.firstOrNull { !it.isDirectory && it.name.equals("mapping.json", ignoreCase = true) }?.let { mapEntry ->
                 runCatching {
@@ -634,7 +734,6 @@ object ProjectArchiveEngine {
             }
 
             // 2. Rank icon candidates (prefer mapped icons & high density directories before deduplicating)
-            // Unbounded full-scale parsing for packs with 10,000+ icons
             val rawCandidates = entries.filter { e ->
                 !e.isDirectory &&
                     (e.name.endsWith(".png", true) ||
@@ -678,46 +777,99 @@ object ProjectArchiveEngine {
                 }
             }
 
+            // 3. Multi-threaded bounded pipeline: sequential ZIP byte pre-read (48/batch) -> parallel CPU decode/trim/hash/save
             val seenCompIconPairs = HashSet<String>()
+            val usedFileNames = HashSet<String>()
             val total = candidates.size.coerceAtLeast(1)
-            candidates.forEachIndexed { idx, entry ->
-                val rawFileBase = entry.name.substringAfterLast('/').substringBeforeLast('.')
-                val folderName = entry.name.substringBeforeLast('/', "").substringAfterLast('/', "")
-                val lookupBase = if (rawFileBase.lowercase() in setOf("icon", "ic_icon") && isPackageName(folderName)) {
-                    folderName
-                } else {
-                    rawFileBase
+            val completedCounter = AtomicInteger(0)
+            val workerDispatcher = parallelWorkerDispatcher()
+
+            for (batch in candidates.chunked(48)) {
+                val preparedBatch = batch.map { entry ->
+                    val rawFileBase = entry.name.substringAfterLast('/').substringBeforeLast('.')
+                    val folderName = entry.name.substringBeforeLast('/', "").substringAfterLast('/', "")
+                    val lookupBase = if (rawFileBase.lowercase() in setOf("icon", "ic_icon") && isPackageName(folderName)) {
+                        folderName
+                    } else {
+                        rawFileBase
+                    }
+
+                    val baseSafe = PreFlightSanitizer.sanitizeName(lookupBase)
+                    var uniqueFileName = baseSafe
+                    var suffix = 2
+                    while (!usedFileNames.add(uniqueFileName)) {
+                        uniqueFileName = "${baseSafe}_$suffix"
+                        suffix++
+                    }
+
+                    val isSvg = entry.name.endsWith(".svg", true)
+                    val isApkXml = entry.name.endsWith(".xml", true) && isApk
+                    val svgText = if (isSvg) runCatching { zip.getInputStream(entry).bufferedReader().readText() }.getOrNull() else null
+                    val rawBytes = if (!isSvg && !isApkXml) runCatching { zip.getInputStream(entry).use { it.readBytes() } }.getOrNull() else null
+
+                    PreparedArchiveEntry(
+                        lookupBase = lookupBase,
+                        safeFileName = uniqueFileName,
+                        entryPath = entry.name,
+                        isSvg = isSvg,
+                        isApkXml = isApkXml,
+                        rawBytes = rawBytes,
+                        svgText = svgText
+                    )
                 }
 
-                val bmp: Bitmap? = runCatching {
-                    when {
-                        entry.name.endsWith(".svg", true) -> {
-                            val svg = zip.getInputStream(entry).bufferedReader().readText()
-                            SvgPathParser.rasterizeSvgXml(svg, 512)
-                        }
-                        entry.name.endsWith(".xml", true) && isApk -> {
-                            resolver?.decodeDrawableToBitmap(entry.name, 512)
-                        }
-                        else -> {
-                            val bytes = zip.getInputStream(entry).use { it.readBytes() }
-                            decodeSampledBitmap(bytes, 512)
-                        }
-                    }
-                }.getOrNull()
+                val decodedBatch: List<Pair<String, IconAssetEntity?>> = coroutineScope {
+                    preparedBatch.map { item ->
+                        async(workerDispatcher) {
+                            val bmp: Bitmap? = runCatching {
+                                when {
+                                    item.isSvg && item.svgText != null -> {
+                                        SvgPathParser.rasterizeSvgXml(item.svgText, 512)
+                                    }
+                                    item.isApkXml -> {
+                                        resolver?.decodeDrawableToBitmap(item.entryPath, 512)
+                                    }
+                                    item.rawBytes != null -> {
+                                        decodeSampledBitmap(item.rawBytes, 512)
+                                    }
+                                    else -> null
+                                }
+                            }.getOrNull()
 
-                if (bmp != null) {
-                    val norm = IconProcessor.autoTrimAndNormalize(bmp, 512)
-                    bmp.recycle()
-                    val entity = persistImportedBitmap(
-                        projectId = projectId,
-                        rawName = lookupBase,
-                        bitmap512 = norm,
-                        fileVault = fileVault,
-                        packId = packId,
-                        sourcePackName = packDisplayName,
-                        packFolderSlug = packFolderSlug
-                    )
-                    norm.recycle()
+                            val entity = if (bmp != null) {
+                                val norm = IconProcessor.autoTrimAndNormalize(bmp, 512)
+                                bmp.recycle()
+                                val saved = persistImportedBitmap(
+                                    projectId = projectId,
+                                    rawName = item.lookupBase,
+                                    bitmap512 = norm,
+                                    fileVault = fileVault,
+                                    packId = packId,
+                                    sourcePackName = packDisplayName,
+                                    packFolderSlug = packFolderSlug,
+                                    preAssignedFileName = item.safeFileName
+                                )
+                                norm.recycle()
+                                saved
+                            } else {
+                                null
+                            }
+
+                            val done = completedCounter.incrementAndGet()
+                            if (done % 24 == 0 || done == total) {
+                                onProgress(
+                                    10 + (done * 85 / total),
+                                    "多线程并发解析 $done/$total 个图标（${workerConcurrency} 线程）…"
+                                )
+                            }
+                            item.lookupBase to entity
+                        }
+                    }.awaitAll()
+                }
+
+                // Coordinator thread: apply mappings and flush chunks cleanly without lock contention
+                for ((lookupBase, entity) in decodedBatch) {
+                    if (entity == null) continue
                     allIcons.add(entity)
                     chunkIcons.add(entity)
 
@@ -763,7 +915,6 @@ object ProjectArchiveEngine {
                             }
                         }
                     } else {
-                        // Flyme / MIUI package-named file/folder mapping (e.g. icons/com.tencent.mm.png)
                         inferPackageBindingFromName(
                             projectId = projectId,
                             iconId = entity.iconId,
@@ -787,12 +938,6 @@ object ProjectArchiveEngine {
                     onChunkReady?.invoke(chunkIcons.toList(), chunkBindings.toList())
                     chunkIcons.clear()
                     chunkBindings.clear()
-                }
-                if (idx % 20 == 0 || idx == total - 1) {
-                    onProgress(
-                        10 + ((idx + 1) * 85 / total),
-                        "已解析 ${idx + 1}/$total 个图标（含 ${allBindings.size} 条映射）…"
-                    )
                 }
             }
         }
@@ -1013,7 +1158,8 @@ object ProjectArchiveEngine {
         fileVault: FileVault,
         packId: String? = null,
         sourcePackName: String = "",
-        packFolderSlug: String? = null
+        packFolderSlug: String? = null,
+        preAssignedFileName: String? = null
     ): IconAssetEntity {
         val iconId = UUID.randomUUID().toString()
         val safeName = PreFlightSanitizer.sanitizeName(rawName)
@@ -1022,7 +1168,7 @@ object ProjectArchiveEngine {
             iconId = iconId,
             bitmap512 = bitmap512,
             packFolderSlug = packFolderSlug,
-            preferredFileName = if (!packFolderSlug.isNullOrBlank()) safeName else null
+            preferredFileName = preAssignedFileName ?: if (!packFolderSlug.isNullOrBlank()) safeName else null
         )
         val sha = IconProcessor.computeSha256Png(bitmap512)
         val dHash = IconProcessor.computeDHash(bitmap512)

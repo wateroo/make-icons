@@ -119,6 +119,9 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
     val undoRedoFlags by viewModel.undoRedoUi.collectAsStateWithLifecycle()
     val editingIconId by viewModel.editingIconId.collectAsStateWithLifecycle()
     val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
+    val isScanningDuplicates by viewModel.isScanningDuplicates.collectAsStateWithLifecycle()
+    val duplicateClusters by viewModel.duplicateClusters.collectAsStateWithLifecycle()
+    val resolvedAppMappings by viewModel.resolvedAppMappings.collectAsStateWithLifecycle()
     val importState by viewModel.importState.collectAsStateWithLifecycle()
     val exportState by viewModel.exportState.collectAsStateWithLifecycle()
     val preFlightReport by viewModel.preFlightReport.collectAsStateWithLifecycle()
@@ -343,6 +346,7 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
                                 apps = apps,
                                 icons = icons,
                                 bindings = bindings,
+                                precomputedMappings = resolvedAppMappings,
                                 globalRecipe = globalRecipe,
                                 isScanning = isScanning,
                                 onScanApps = viewModel::scanApps,
@@ -392,6 +396,10 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
                                 onExportPackGroup = viewModel::exportPackGroupArchive,
                                 onDeletePackGroup = viewModel::deletePackGroup,
                                 onFindDuplicates = viewModel::findDuplicateClusters,
+                                duplicateClusters = duplicateClusters,
+                                isScanningDuplicates = isScanningDuplicates,
+                                onScanDuplicatesAsync = viewModel::scanDuplicatesAsync,
+                                onDismissDuplicates = viewModel::dismissDuplicateClusters,
                                 onMergeDuplicateCluster = viewModel::mergeDuplicateCluster,
                                 onMergeAllDuplicates = viewModel::mergeAllDuplicates,
                                 onRenameAsset = viewModel::renameIconAsset,
@@ -430,6 +438,10 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
                                     )
                                 },
                                 onFindDuplicates = viewModel::findDuplicateClusters,
+                                duplicateClusters = duplicateClusters,
+                                isScanningDuplicates = isScanningDuplicates,
+                                onScanDuplicatesAsync = viewModel::scanDuplicatesAsync,
+                                onDismissDuplicates = viewModel::dismissDuplicateClusters,
                                 onMergeDuplicateCluster = viewModel::mergeDuplicateCluster,
                                 onMergeAllDuplicates = viewModel::mergeAllDuplicates,
                                 onSelectEditingIcon = viewModel::setEditingIconId,

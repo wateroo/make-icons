@@ -35,7 +35,7 @@ class ImportPackWorker(
             val existingApps = repo.getApps(projectId)
             val (activeComponents, activePackages) = repo.getActiveTargetKeys(projectId)
 
-            val result = ProjectArchiveEngine.importExternalResourceFile(
+            val result = ProjectArchiveEngine.importExternalResourceFileSuspend(
                 context = applicationContext,
                 projectId = projectId,
                 uri = uri,

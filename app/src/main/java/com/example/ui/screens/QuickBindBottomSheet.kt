@@ -29,10 +29,12 @@ import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -106,6 +108,19 @@ fun QuickBindBottomSheet(
         }
     }
 
+    val distinctCandidateSources = remember(candidateItems) {
+        candidateItems.map { (rule, icon) ->
+            resolveSourcePackLabel(rule.sourcePackName, icon)
+        }.distinct()
+    }
+    var selectedSourceFilter by remember(app.appId) { mutableStateOf<String?>(null) }
+    val visibleCandidateItems = remember(candidateItems, selectedSourceFilter) {
+        if (selectedSourceFilter == null) candidateItems
+        else candidateItems.filter { (rule, icon) ->
+            resolveSourcePackLabel(rule.sourcePackName, icon) == selectedSourceFilter
+        }
+    }
+
     val relatedRules = remember(bindings, currentIcon, app) {
         val iconId = currentIcon?.iconId
         if (iconId != null) bindings.filter { it.iconId == iconId }
@@ -124,7 +139,9 @@ fun QuickBindBottomSheet(
         else {
             val q = searchQuery.trim().lowercase()
             icons.filter {
-                it.displayName.lowercase().contains(q) || it.sanitizedResName.lowercase().contains(q)
+                it.displayName.lowercase().contains(q) ||
+                    it.sanitizedResName.lowercase().contains(q) ||
+                    it.sourcePackName.lowercase().contains(q)
             }
         }
     }
@@ -227,11 +244,39 @@ fun QuickBindBottomSheet(
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.testTag("quick_bind_candidates_header")
                     )
-                    candidateItems.forEach { (rule, icon) ->
+                    if (distinctCandidateSources.size >= 2 || candidateItems.size > 3) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            contentPadding = PaddingValues(vertical = 2.dp)
+                        ) {
+                            item(key = "all_sources") {
+                                FilterChip(
+                                    selected = selectedSourceFilter == null,
+                                    onClick = { selectedSourceFilter = null },
+                                    label = { Text("全部来源 (${candidateItems.size})") },
+                                    modifier = Modifier.testTag("candidate_filter_all")
+                                )
+                            }
+                            items(distinctCandidateSources, key = { it }) { srcName ->
+                                val count = candidateItems.count { (r, ic) ->
+                                    resolveSourcePackLabel(r.sourcePackName, ic) == srcName
+                                }
+                                FilterChip(
+                                    selected = selectedSourceFilter == srcName,
+                                    onClick = {
+                                        selectedSourceFilter = if (selectedSourceFilter == srcName) null else srcName
+                                    },
+                                    label = { Text("$srcName ($count)") },
+                                    modifier = Modifier.testTag("candidate_filter_$srcName")
+                                )
+                            }
+                        }
+                    }
+                    visibleCandidateItems.forEach { (rule, icon) ->
                         val isActiveCandidate = rule.ruleId == currentRule?.ruleId ||
                             (rule.isActive && currentIcon?.iconId == icon.iconId)
-                        val sourceLabel = rule.sourcePackName.ifBlank { icon.sourcePackName }.ifBlank { "手动绑定/本地库" }
-                        val matchMode = if (rule.componentInfo == app.componentInfo) "组件精确匹配" else "同包名匹配"
+                        val sourceLabel = resolveSourcePackLabel(rule.sourcePackName, icon)
+                        val matchMode = if (rule.componentInfo == app.componentInfo) "组件精确匹配" else "同包名候选"
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = if (isActiveCandidate) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
@@ -265,7 +310,7 @@ fun QuickBindBottomSheet(
                                         .background(MaterialTheme.colorScheme.surface)
                                         .padding(4.dp)
                                 )
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -285,13 +330,31 @@ fun QuickBindBottomSheet(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    Text(
-                                        text = "来自：$sourceLabel · $matchMode",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (isActiveCandidate) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        SourcePackTagBadge(
+                                            text = "来源：$sourceLabel",
+                                            highlighted = isActiveCandidate,
+                                            modifier = Modifier
+                                                .weight(1f, fill = false)
+                                                .testTag("candidate_source_tag_${icon.iconId}")
+                                        )
+                                        Text(
+                                            text = matchMode,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (isActiveCandidate) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.72f))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
                                 }
                                 if (isActiveCandidate) {
                                     Row(
@@ -344,11 +407,12 @@ fun QuickBindBottomSheet(
                 ) {
                     items(recommendations, key = { it.icon.iconId }) { rec ->
                         val isCurrent = currentIcon?.iconId == rec.icon.iconId
+                        val recSource = resolveSourcePackLabel("", rec.icon)
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
                             modifier = Modifier
-                                .width(92.dp)
+                                .width(106.dp)
                                 .border(
                                     width = if (isCurrent) 1.5.dp else 1.dp,
                                     color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
@@ -362,19 +426,31 @@ fun QuickBindBottomSheet(
                         ) {
                             Column(
                                 modifier = Modifier.padding(8.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 AsyncImage(
                                     model = File(rec.icon.thumbCacheKey),
                                     contentDescription = rec.icon.displayName,
                                     modifier = Modifier.size(44.dp)
                                 )
-                                Spacer(Modifier.height(4.dp))
+                                Spacer(Modifier.height(2.dp))
                                 Text(
                                     text = rec.icon.displayName,
                                     style = MaterialTheme.typography.labelSmall,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = recSource,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.75f))
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
                                 )
                                 Text(
                                     text = "${(rec.score * 100).toInt()}%",
@@ -392,7 +468,7 @@ fun QuickBindBottomSheet(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                placeholder = { Text("搜索图标库按文件名绑定…") },
+                placeholder = { Text("搜索图标名或来源图标包…") },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -400,15 +476,16 @@ fun QuickBindBottomSheet(
             )
 
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 68.dp),
+                columns = GridCells.Adaptive(minSize = 84.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 120.dp, max = 210.dp),
+                    .heightIn(min = 120.dp, max = 230.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(filteredIcons.take(48), key = { it.iconId }) { icon ->
                     val bound = currentIcon?.iconId == icon.iconId
+                    val iconSource = resolveSourcePackLabel("", icon)
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(12.dp))
@@ -426,7 +503,10 @@ fun QuickBindBottomSheet(
                             .padding(6.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
                             AsyncImage(
                                 model = File(icon.thumbCacheKey),
                                 contentDescription = icon.displayName,
@@ -437,6 +517,17 @@ fun QuickBindBottomSheet(
                                 style = MaterialTheme.typography.labelSmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = iconSource,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.72f))
+                                    .padding(horizontal = 4.dp, vertical = 1.dp)
                             )
                         }
                         if (bound) {
@@ -530,5 +621,48 @@ fun QuickBindBottomSheet(
                 }
             }
         }
+    }
+}
+
+private fun resolveSourcePackLabel(ruleSourceName: String, icon: IconAssetEntity): String {
+    val explicit = ruleSourceName.ifBlank { icon.sourcePackName }.trim()
+    if (explicit.isNotBlank()) return explicit
+    return when (icon.origin) {
+        "NATIVE_REDRAW" -> "原生图标重绘"
+        "PRESET" -> "内置默认库"
+        else -> "手动绑定/本地库"
+    }
+}
+
+@Composable
+private fun SourcePackTagBadge(
+    text: String,
+    highlighted: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(
+                if (highlighted) MaterialTheme.colorScheme.secondaryContainer
+                else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+            )
+            .padding(horizontal = 7.dp, vertical = 3.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Default.FolderZip,
+            contentDescription = null,
+            tint = if (highlighted) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.size(12.dp)
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (highlighted) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }

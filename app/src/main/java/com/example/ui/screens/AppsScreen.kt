@@ -56,6 +56,7 @@ import com.example.data.local.AppEntryEntity
 import com.example.data.local.BindingRuleEntity
 import com.example.data.local.IconAssetEntity
 import com.example.data.model.CraftRecipe
+import com.example.ui.ResolvedAppMapping
 import com.example.ui.components.CraftRenderedIcon
 import com.example.ui.theme.TabularNumberStyle
 
@@ -67,16 +68,12 @@ enum class AppFilterTab(val label: String) {
     FUTURE("未来应用")
 }
 
-private data class ResolvedAppMapping(
-    val activeRule: BindingRuleEntity?,
-    val candidateRules: List<BindingRuleEntity>
-)
-
 @Composable
 fun AppsScreen(
     apps: List<AppEntryEntity>,
     icons: List<IconAssetEntity>,
     bindings: List<BindingRuleEntity>,
+    precomputedMappings: Map<String, ResolvedAppMapping>? = null,
     globalRecipe: CraftRecipe,
     isScanning: Boolean,
     onScanApps: () -> Unit,
@@ -97,14 +94,11 @@ fun AppsScreen(
     var showFutureAppDialog by remember { mutableStateOf(false) }
 
     val iconMap = remember(icons) { icons.associateBy { it.iconId } }
-    val rulesByComponent = remember(bindings) { bindings.groupBy { it.componentInfo } }
-    val rulesByPackage = remember(bindings) {
-        bindings.groupBy {
+    val resolvedMappings = precomputedMappings ?: remember(apps, bindings, iconMap) {
+        val rulesByComponent = bindings.groupBy { it.componentInfo }
+        val rulesByPackage = bindings.groupBy {
             it.packageName.ifBlank { BindingRuleEntity.extractPackageName(it.componentInfo) }.lowercase()
         }
-    }
-
-    val resolvedMappings = remember(apps, rulesByComponent, rulesByPackage, iconMap) {
         apps.associate { app ->
             val exact = rulesByComponent[app.componentInfo].orEmpty().filter { iconMap.containsKey(it.iconId) }
             val byPkg = rulesByPackage[app.packageName.lowercase()].orEmpty().filter { iconMap.containsKey(it.iconId) }

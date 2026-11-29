@@ -41,7 +41,7 @@ class BuildExportWorker(
 
         return try {
             val (outFile, shaShort) = when (format) {
-                ExportFormat.SIGNED_APK -> StreamingApkPackager.buildSignedApk(
+                ExportFormat.SIGNED_APK -> StreamingApkPackager.buildSignedApkSuspend(
                     project = project,
                     plan = plan,
                     fileVault = repo.fileVault,
@@ -49,7 +49,7 @@ class BuildExportWorker(
                         setProgressAsync(workDataOf(KEY_PROGRESS to pct, KEY_MESSAGE to msg))
                     }
                 )
-                ExportFormat.STANDARD_ZIP -> PackExportGenerators.buildStandardZip(
+                ExportFormat.STANDARD_ZIP -> PackExportGenerators.buildStandardZipSuspend(
                     project = project,
                     plan = plan,
                     fileVault = repo.fileVault,
@@ -57,7 +57,7 @@ class BuildExportWorker(
                         setProgressAsync(workDataOf(KEY_PROGRESS to pct, KEY_MESSAGE to msg))
                     }
                 )
-                ExportFormat.FLYME_MTZ -> PackExportGenerators.buildFlymeMtz(
+                ExportFormat.FLYME_MTZ -> PackExportGenerators.buildFlymeMtzSuspend(
                     project = project,
                     plan = plan,
                     fileVault = repo.fileVault,

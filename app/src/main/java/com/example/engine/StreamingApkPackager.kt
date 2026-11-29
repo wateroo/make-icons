@@ -7,22 +7,46 @@ import com.example.data.local.AppEntryEntity
 import com.example.data.local.FileVault
 import com.example.data.local.ProjectEntity
 import com.example.data.model.CraftRecipe
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
+@OptIn(ExperimentalCoroutinesApi::class)
 object StreamingApkPackager {
 
+    private val workerConcurrency: Int
+        get() = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+
+    private fun parallelWorkerDispatcher() =
+        Dispatchers.Default.limitedParallelism(workerConcurrency)
+
     fun buildSignedApk(
+        project: ProjectEntity,
+        plan: SanitizedPackPlan,
+        fileVault: FileVault,
+        onProgress: (Int, String) -> Unit
+    ): Pair<File, String> = runBlocking(Dispatchers.Default) {
+        buildSignedApkSuspend(project, plan, fileVault, onProgress)
+    }
+
+    suspend fun buildSignedApkSuspend(
         project: ProjectEntity,
         plan: SanitizedPackPlan,
         fileVault: FileVault,
@@ -45,22 +69,32 @@ object StreamingApkPackager {
         uponBmp.recycle()
 
         val total = plan.icons.size.coerceAtLeast(1)
-        plan.icons.forEachIndexed { idx, entry ->
-            val icon = entry.icon
-            val recipe = if (icon.hasCustomOverride && !icon.overrideRecipeJson.isNullOrBlank()) {
-                CraftRecipe.fromJson(icon.overrideRecipeJson)
-            } else {
-                globalRecipe
-            }
-            val fg = fileVault.loadBitmap(icon.originalFilePath)
-            val rendered = CraftRenderEngine.renderIcon(fg, recipe, resPx, dynamicCalendarDay = null)
-            savePng(File(renderedDir, "${entry.safeResName}.png"), rendered)
-            fg?.recycle()
-            rendered.recycle()
+        val completed = AtomicInteger(0)
+        val worker = parallelWorkerDispatcher()
 
-            if (idx % 12 == 0 || idx == total - 1) {
-                val pct = 10 + ((idx + 1) * 55 / total)
-                onProgress(pct, "正在渲染 ${idx + 1}/$total (${resPx}px nodpi)…")
+        for (batch in plan.icons.chunked(24)) {
+            coroutineScope {
+                batch.map { entry ->
+                    async(worker) {
+                        val icon = entry.icon
+                        val recipe = if (icon.hasCustomOverride && !icon.overrideRecipeJson.isNullOrBlank()) {
+                            CraftRecipe.fromJson(icon.overrideRecipeJson)
+                        } else {
+                            globalRecipe
+                        }
+                        val fg = fileVault.loadBitmap(icon.originalFilePath)
+                        val rendered = CraftRenderEngine.renderIcon(fg, recipe, resPx, dynamicCalendarDay = null)
+                        savePng(File(renderedDir, "${entry.safeResName}.png"), rendered)
+                        fg?.recycle()
+                        rendered.recycle()
+
+                        val done = completed.incrementAndGet()
+                        if (done % 12 == 0 || done == total) {
+                            val pct = 10 + (done * 55 / total)
+                            onProgress(pct, "多线程并发渲染 $done/$total (${resPx}px nodpi)…")
+                        }
+                    }
+                }.awaitAll()
             }
         }
 
@@ -221,9 +255,25 @@ object StreamingApkPackager {
     }
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 object PackExportGenerators {
 
+    private val workerConcurrency: Int
+        get() = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+
+    private fun parallelWorkerDispatcher() =
+        Dispatchers.Default.limitedParallelism(workerConcurrency)
+
     fun buildStandardZip(
+        project: ProjectEntity,
+        plan: SanitizedPackPlan,
+        fileVault: FileVault,
+        onProgress: (Int, String) -> Unit
+    ): Pair<File, String> = runBlocking(Dispatchers.Default) {
+        buildStandardZipSuspend(project, plan, fileVault, onProgress)
+    }
+
+    suspend fun buildStandardZipSuspend(
         project: ProjectEntity,
         plan: SanitizedPackPlan,
         fileVault: FileVault,
@@ -259,6 +309,10 @@ object PackExportGenerators {
             }
         }.toString(2)
 
+        val worker = parallelWorkerDispatcher()
+        val completed = AtomicInteger(0)
+        val total = plan.icons.size.coerceAtLeast(1)
+
         ZipOutputStream(BufferedOutputStream(FileOutputStream(outFile), 65536)).use { zos ->
             writeStringEntry(zos, "appfilter.xml", appfilter)
             writeStringEntry(zos, "drawable.xml", drawableXml)
@@ -272,19 +326,34 @@ object PackExportGenerators {
             writeBitmapEntry(zos, "icons/iconupon.png", uponBmp)
             backBmp.recycle(); maskBmp.recycle(); uponBmp.recycle()
 
-            val total = plan.icons.size.coerceAtLeast(1)
-            plan.icons.forEachIndexed { idx, entry ->
-                val recipe = if (entry.icon.hasCustomOverride && !entry.icon.overrideRecipeJson.isNullOrBlank()) {
-                    CraftRecipe.fromJson(entry.icon.overrideRecipeJson)
-                } else globalRecipe
-                val fg = fileVault.loadBitmap(entry.icon.originalFilePath)
-                val rendered = CraftRenderEngine.renderIcon(fg, recipe, resPx)
-                writeBitmapEntry(zos, "icons/${entry.safeResName}.png", rendered)
-                fg?.recycle()
-                rendered.recycle()
+            for (batch in plan.icons.chunked(24)) {
+                val encodedBatch = coroutineScope {
+                    batch.map { entry ->
+                        async(worker) {
+                            val recipe = if (entry.icon.hasCustomOverride && !entry.icon.overrideRecipeJson.isNullOrBlank()) {
+                                CraftRecipe.fromJson(entry.icon.overrideRecipeJson)
+                            } else globalRecipe
+                            val fg = fileVault.loadBitmap(entry.icon.originalFilePath)
+                            val rendered = CraftRenderEngine.renderIcon(fg, recipe, resPx)
+                            val pngBytes = ByteArrayOutputStream(24 * 1024).use { bos ->
+                                rendered.compress(Bitmap.CompressFormat.PNG, 100, bos)
+                                bos.toByteArray()
+                            }
+                            fg?.recycle()
+                            rendered.recycle()
 
-                if (idx % 12 == 0 || idx == total - 1) {
-                    onProgress(15 + ((idx + 1) * 80 / total), "打包标准 ZIP ${idx + 1}/$total…")
+                            val done = completed.incrementAndGet()
+                            if (done % 12 == 0 || done == total) {
+                                onProgress(15 + (done * 80 / total), "多线程打包标准 ZIP $done/$total…")
+                            }
+                            entry.safeResName to pngBytes
+                        }
+                    }.awaitAll()
+                }
+                for ((name, bytes) in encodedBatch) {
+                    zos.putNextEntry(ZipEntry("icons/$name.png"))
+                    zos.write(bytes)
+                    zos.closeEntry()
                 }
             }
         }
@@ -293,6 +362,15 @@ object PackExportGenerators {
     }
 
     fun buildFlymeMtz(
+        project: ProjectEntity,
+        plan: SanitizedPackPlan,
+        fileVault: FileVault,
+        onProgress: (Int, String) -> Unit
+    ): Pair<File, String> = runBlocking(Dispatchers.Default) {
+        buildFlymeMtzSuspend(project, plan, fileVault, onProgress)
+    }
+
+    suspend fun buildFlymeMtzSuspend(
         project: ProjectEntity,
         plan: SanitizedPackPlan,
         fileVault: FileVault,
@@ -315,27 +393,51 @@ object PackExportGenerators {
             </FlymeTheme>
         """.trimIndent()
 
+        val writtenPackages = HashSet<String>()
+        val targets = plan.bindings.mapNotNull { binding ->
+            val pkg = binding.componentInfo.removePrefix("ComponentInfo{").substringBefore('/').trim()
+            if (pkg.isBlank() || !writtenPackages.add(pkg)) null
+            else iconMap[binding.iconId]?.let { pkg to it }
+        }
+
+        val worker = parallelWorkerDispatcher()
+        val completed = AtomicInteger(0)
+        val total = targets.size.coerceAtLeast(1)
+
         ZipOutputStream(BufferedOutputStream(FileOutputStream(outFile), 65536)).use { zos ->
             writeStringEntry(zos, "description.xml", descXml)
-            val writtenPackages = HashSet<String>()
-            val total = plan.bindings.size.coerceAtLeast(1)
 
-            plan.bindings.forEachIndexed { idx, binding ->
-                val pkg = binding.componentInfo.removePrefix("ComponentInfo{").substringBefore('/').trim()
-                if (pkg.isBlank() || !writtenPackages.add(pkg)) return@forEachIndexed
-                val iconEntry = iconMap[binding.iconId] ?: return@forEachIndexed
-                val recipe = if (iconEntry.icon.hasCustomOverride && !iconEntry.icon.overrideRecipeJson.isNullOrBlank()) {
-                    CraftRecipe.fromJson(iconEntry.icon.overrideRecipeJson)
-                } else globalRecipe
-                val fg = fileVault.loadBitmap(iconEntry.icon.originalFilePath)
-                val rendered = CraftRenderEngine.renderIcon(fg, recipe, resPx)
-                writeBitmapEntry(zos, "icons/$pkg.png", rendered)
-                writeBitmapEntry(zos, "com.meizu.flyme.launcher/res/drawable-xxhdpi/$pkg.png", rendered)
-                fg?.recycle()
-                rendered.recycle()
+            for (batch in targets.chunked(24)) {
+                val encodedBatch = coroutineScope {
+                    batch.map { (pkg, iconEntry) ->
+                        async(worker) {
+                            val recipe = if (iconEntry.icon.hasCustomOverride && !iconEntry.icon.overrideRecipeJson.isNullOrBlank()) {
+                                CraftRecipe.fromJson(iconEntry.icon.overrideRecipeJson)
+                            } else globalRecipe
+                            val fg = fileVault.loadBitmap(iconEntry.icon.originalFilePath)
+                            val rendered = CraftRenderEngine.renderIcon(fg, recipe, resPx)
+                            val pngBytes = ByteArrayOutputStream(24 * 1024).use { bos ->
+                                rendered.compress(Bitmap.CompressFormat.PNG, 100, bos)
+                                bos.toByteArray()
+                            }
+                            fg?.recycle()
+                            rendered.recycle()
 
-                if (idx % 10 == 0 || idx == total - 1) {
-                    onProgress(15 + ((idx + 1) * 80 / total), "生成 Flyme 包 ${idx + 1}/$total…")
+                            val done = completed.incrementAndGet()
+                            if (done % 10 == 0 || done == total) {
+                                onProgress(15 + (done * 80 / total), "多线程生成 Flyme 包 $done/$total…")
+                            }
+                            pkg to pngBytes
+                        }
+                    }.awaitAll()
+                }
+                for ((pkg, bytes) in encodedBatch) {
+                    zos.putNextEntry(ZipEntry("icons/$pkg.png"))
+                    zos.write(bytes)
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry("com.meizu.flyme.launcher/res/drawable-xxhdpi/$pkg.png"))
+                    zos.write(bytes)
+                    zos.closeEntry()
                 }
             }
         }

@@ -46,12 +46,18 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+
+data class ResolvedAppMapping(
+    val activeRule: BindingRuleEntity?,
+    val candidateRules: List<BindingRuleEntity>
+)
 
 data class DuplicateCluster(
     val primaryIcon: IconAssetEntity,
@@ -117,6 +123,12 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
 
+    private val _isScanningDuplicates = MutableStateFlow(false)
+    val isScanningDuplicates: StateFlow<Boolean> = _isScanningDuplicates.asStateFlow()
+
+    private val _duplicateClusters = MutableStateFlow<List<DuplicateCluster>?>(null)
+    val duplicateClusters: StateFlow<List<DuplicateCluster>?> = _duplicateClusters.asStateFlow()
+
     private val _importState = MutableStateFlow(WorkerProgressState())
     val importState: StateFlow<WorkerProgressState> = _importState.asStateFlow()
 
@@ -132,10 +144,38 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
     private val _readyExportedPackFile = MutableSharedFlow<File>(extraBufferCapacity = 2)
     val readyExportedPackFile = _readyExportedPackFile.asSharedFlow()
 
+    val resolvedAppMappings: StateFlow<Map<String, ResolvedAppMapping>> =
+        combine(apps, icons, bindings) { appList, iconList, bindingList ->
+            val iconIds = HashSet<String>(iconList.size * 2)
+            for (ic in iconList) iconIds.add(ic.iconId)
+            val validBindings = bindingList.filter { iconIds.contains(it.iconId) }
+            val rulesByComp = validBindings.groupBy { it.componentInfo }
+            val rulesByPkg = validBindings.groupBy {
+                it.packageName.ifBlank { BindingRuleEntity.extractPackageName(it.componentInfo) }.lowercase()
+            }
+            appList.associate { app ->
+                val exact = rulesByComp[app.componentInfo].orEmpty()
+                val byPkg = rulesByPkg[app.packageName.lowercase()].orEmpty()
+                val active = exact.firstOrNull { it.isActive } ?: byPkg.firstOrNull { it.isActive }
+                val candidates = (exact + byPkg)
+                    .distinctBy { it.iconId }
+                    .sortedWith(
+                        compareByDescending<BindingRuleEntity> { it.isActive }
+                            .thenByDescending { it.componentInfo == app.componentInfo }
+                            .thenByDescending { it.matchConfidence }
+                    )
+                app.appId to ResolvedAppMapping(active, candidates)
+            }
+        }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
     val preFlightReport: StateFlow<PreFlightReport> = combine(activeProject, icons, bindings) { proj, iconList, bindList ->
         if (proj == null) PreFlightReport()
         else PreFlightSanitizer.buildPlan(proj, iconList, bindList).report
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PreFlightReport())
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PreFlightReport())
 
     init {
         viewModelScope.launch {
@@ -669,33 +709,23 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun findDuplicateClusters(): List<DuplicateCluster> {
-        val allIcons = icons.value
-        val visited = HashSet<String>()
-        val clusters = mutableListOf<DuplicateCluster>()
+    fun findDuplicateClusters(): List<DuplicateCluster> = computeDuplicateClusters(icons.value)
 
-        for (i in allIcons.indices) {
-            val a = allIcons[i]
-            if (visited.contains(a.iconId)) continue
-            val group = mutableListOf(a)
-            var matchType = "文件完全一致"
-            for (j in i + 1 until allIcons.size) {
-                val b = allIcons[j]
-                if (visited.contains(b.iconId)) continue
-                if (a.sha256 == b.sha256) {
-                    group.add(b)
-                } else if (IconProcessor.hammingDistance(a.dHash, b.dHash) <= 5) {
-                    group.add(b)
-                    matchType = "视觉内容相似"
-                }
+    fun scanDuplicatesAsync() {
+        if (_isScanningDuplicates.value) return
+        val snapshot = icons.value
+        viewModelScope.launch {
+            _isScanningDuplicates.value = true
+            val clusters = withContext(Dispatchers.Default) {
+                computeDuplicateClusters(snapshot)
             }
-            if (group.size > 1) {
-                group.forEach { visited.add(it.iconId) }
-                val sorted = group.sortedByDescending { it.width * it.height }
-                clusters.add(DuplicateCluster(sorted.first(), sorted.drop(1), matchType))
-            }
+            _duplicateClusters.value = clusters
+            _isScanningDuplicates.value = false
         }
-        return clusters
+    }
+
+    fun dismissDuplicateClusters() {
+        _duplicateClusters.value = null
     }
 
     fun mergeDuplicateCluster(cluster: DuplicateCluster) {
@@ -709,6 +739,12 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
                 repository.upsertBindings(reassigned)
             }
             repository.deleteIcons(pid, dupIds.toList())
+            if (_duplicateClusters.value != null) {
+                val refreshedIcons = repository.getIcons(pid)
+                _duplicateClusters.value = withContext(Dispatchers.Default) {
+                    computeDuplicateClusters(refreshedIcons)
+                }
+            }
             _snackbarMessages.tryEmit("已保留 ${cluster.primaryIcon.sanitizedResName} 并清理 ${dupIds.size} 个重复图标")
         }
     }
@@ -716,8 +752,11 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
     fun mergeAllDuplicates() {
         val pid = _activeProjectId.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            val clusters = findDuplicateClusters()
+            val clusters = _duplicateClusters.value ?: withContext(Dispatchers.Default) {
+                computeDuplicateClusters(icons.value)
+            }
             if (clusters.isEmpty()) {
+                _duplicateClusters.value = null
                 _snackbarMessages.tryEmit("未检测到重复或高度相似图标")
                 return@launch
             }
@@ -735,6 +774,7 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
             }
             if (reassigned.isNotEmpty()) repository.upsertBindings(reassigned)
             repository.deleteIcons(pid, toDelete)
+            _duplicateClusters.value = null
             _snackbarMessages.tryEmit("去重完成：清理 ${toDelete.size} 个重复图标并无缝迁移规则")
         }
     }
@@ -975,5 +1015,61 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
                 if (c.moveToFirst()) c.getString(0) else null
             }
         }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/')
+    }
+
+    companion object {
+        fun computeDuplicateClusters(allIcons: List<IconAssetEntity>): List<DuplicateCluster> {
+            if (allIcons.size < 2) return emptyList()
+            val visited = HashSet<String>(allIcons.size)
+            val clusters = mutableListOf<DuplicateCluster>()
+
+            // 1. O(N) exact SHA-256 hash grouping
+            val bySha = allIcons.filter { it.sha256.isNotBlank() }.groupBy { it.sha256 }
+            for ((_, group) in bySha) {
+                if (group.size > 1) {
+                    val sorted = group.sortedByDescending { it.width * it.height }
+                    sorted.forEach { visited.add(it.iconId) }
+                    clusters.add(DuplicateCluster(sorted.first(), sorted.drop(1), "文件完全一致"))
+                }
+            }
+
+            // 2. Pigeonhole 6-band 10-bit LSH over 64-bit dHash (guarantees finding every pair with Hamming distance <= 5)
+            val remaining = allIcons.filter { !visited.contains(it.iconId) }
+            if (remaining.size < 2) return clusters
+
+            val bandTables = Array(6) { HashMap<Int, MutableList<IconAssetEntity>>() }
+            for (icon in remaining) {
+                for (band in 0 until 6) {
+                    val key = ((icon.dHash ushr (band * 10)) and 0x3FFL).toInt()
+                    bandTables[band].getOrPut(key) { mutableListOf() }.add(icon)
+                }
+            }
+
+            for (a in remaining) {
+                if (visited.contains(a.iconId)) continue
+                val candidates = LinkedHashMap<String, IconAssetEntity>()
+                for (band in 0 until 6) {
+                    val key = ((a.dHash ushr (band * 10)) and 0x3FFL).toInt()
+                    val bucket = bandTables[band][key] ?: continue
+                    for (b in bucket) {
+                        if (b.iconId != a.iconId && !visited.contains(b.iconId)) {
+                            candidates[b.iconId] = b
+                        }
+                    }
+                }
+                val group = mutableListOf(a)
+                for (b in candidates.values) {
+                    if (IconProcessor.hammingDistance(a.dHash, b.dHash) <= 5) {
+                        group.add(b)
+                    }
+                }
+                if (group.size > 1) {
+                    val sorted = group.sortedByDescending { it.width * it.height }
+                    sorted.forEach { visited.add(it.iconId) }
+                    clusters.add(DuplicateCluster(sorted.first(), sorted.drop(1), "视觉内容相似"))
+                }
+            }
+            return clusters
+        }
     }
 }
