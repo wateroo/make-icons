@@ -34,11 +34,10 @@ import java.util.zip.ZipOutputStream
 @OptIn(ExperimentalCoroutinesApi::class)
 object ProjectArchiveEngine {
 
-    private val workerConcurrency: Int
-        get() = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+    const val WORKER_CONCURRENCY = 12
 
     private fun parallelWorkerDispatcher() =
-        Dispatchers.Default.limitedParallelism(workerConcurrency)
+        Dispatchers.IO.limitedParallelism(WORKER_CONCURRENCY)
 
     data class ImportedPackResult(
         val pack: IconPackEntity,
@@ -777,14 +776,14 @@ object ProjectArchiveEngine {
                 }
             }
 
-            // 3. Multi-threaded bounded pipeline: sequential ZIP byte pre-read (48/batch) -> parallel CPU decode/trim/hash/save
+            // 3. Multi-threaded bounded pipeline (12 threads): sequential ZIP byte pre-read (60/batch) -> parallel CPU decode/trim/hash/save
             val seenCompIconPairs = HashSet<String>()
             val usedFileNames = HashSet<String>()
             val total = candidates.size.coerceAtLeast(1)
             val completedCounter = AtomicInteger(0)
             val workerDispatcher = parallelWorkerDispatcher()
 
-            for (batch in candidates.chunked(48)) {
+            for (batch in candidates.chunked(60)) {
                 val preparedBatch = batch.map { entry ->
                     val rawFileBase = entry.name.substringAfterLast('/').substringBeforeLast('.')
                     val folderName = entry.name.substringBeforeLast('/', "").substringAfterLast('/', "")
@@ -859,7 +858,7 @@ object ProjectArchiveEngine {
                             if (done % 24 == 0 || done == total) {
                                 onProgress(
                                     10 + (done * 85 / total),
-                                    "多线程并发解析 $done/$total 个图标（${workerConcurrency} 线程）…"
+                                    "$WORKER_CONCURRENCY 线程并发解析 $done/$total 个图标…"
                                 )
                             }
                             item.lookupBase to entity

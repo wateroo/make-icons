@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.ViewList
 import androidx.compose.material3.AlertDialog
@@ -74,6 +76,7 @@ import com.example.data.local.BindingRuleEntity
 import com.example.data.local.IconAssetEntity
 import com.example.data.local.IconPackEntity
 import com.example.data.model.CraftRecipe
+import com.example.engine.ConsolidatedPackSummary
 import com.example.ui.DuplicateCluster
 import com.example.ui.WorkerProgressState
 import com.example.ui.theme.TabularMetricLargeStyle
@@ -103,8 +106,14 @@ fun ResourceManagerScreen(
     bindings: List<BindingRuleEntity>,
     globalRecipe: CraftRecipe,
     importState: WorkerProgressState,
+    consolidatedSummary: ConsolidatedPackSummary? = null,
+    consolidationState: WorkerProgressState = WorkerProgressState(),
     onPickPackArchive: () -> Unit,
     onPickSingleImage: () -> Unit,
+    onConsolidateNow: () -> Unit = {},
+    onSaveConsolidatedZip: (File) -> Unit = {},
+    onShareConsolidatedZip: (File) -> Unit = {},
+    onNavigateToExportCenter: () -> Unit = {},
     onExportPackGroup: (String) -> Unit,
     onDeletePackGroup: (String) -> Unit,
     onFindDuplicates: () -> List<DuplicateCluster>,
@@ -211,7 +220,7 @@ fun ResourceManagerScreen(
                     ) {
                         Icon(Icons.Default.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("导入图标包 (APK/ZIP)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("多选导入图标包 (APK/ZIP)", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = onPickSingleImage,
@@ -227,14 +236,19 @@ fun ResourceManagerScreen(
                 }
 
                 Text(
-                    text = "按导入文件名分组存放于本地，全量解析并保留多套包的「包名 ↔ 图标」映射关系（已映射 $mappedIconCount 枚），支持单独导出分组 ZIP。",
+                    text = "支持多选多个 APK/ZIP 图标包，12 线程并发解析并在导入后自动去重、整理全部映射规则（已映射 $mappedIconCount 枚），直接生成完整汇总包。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
 
-        if (importState.isRunning) {
+        val activeBannerState = when {
+            importState.isRunning -> importState
+            consolidationState.isRunning -> consolidationState
+            else -> null
+        }
+        if (activeBannerState != null) {
             Surface(
                 color = MaterialTheme.colorScheme.primaryContainer,
                 shape = RoundedCornerShape(12.dp),
@@ -243,9 +257,9 @@ fun ResourceManagerScreen(
                     .padding(horizontal = 16.dp, vertical = 4.dp)
             ) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(importState.message, style = MaterialTheme.typography.labelLarge)
+                    Text(activeBannerState.message, style = MaterialTheme.typography.labelLarge)
                     LinearProgressIndicator(
-                        progress = { importState.progress / 100f },
+                        progress = { activeBannerState.progress / 100f },
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -431,6 +445,22 @@ fun ResourceManagerScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
+                    if (icons.isNotEmpty() || consolidatedSummary != null) {
+                        item(key = "consolidated_master_pack_card") {
+                            ConsolidatedMasterPackCard(
+                                summary = consolidatedSummary,
+                                currentIconCount = icons.size,
+                                currentActiveRuleCount = bindings.count { it.isActive },
+                                currentCandidateRuleCount = bindings.count { !it.isActive },
+                                packCount = packs.size,
+                                isBusy = importState.isRunning || consolidationState.isRunning,
+                                onConsolidateNow = onConsolidateNow,
+                                onSaveZip = { file -> onSaveConsolidatedZip(file) },
+                                onShareZip = { file -> onShareConsolidatedZip(file) },
+                                onNavigateToExportCenter = onNavigateToExportCenter
+                            )
+                        }
+                    }
                     items(filteredPacks, key = { it.packId }) { pack ->
                         val packIcons = iconsByPack[pack.packId].orEmpty()
                         val packBindings = bindingsByPack[pack.packId].orEmpty()
@@ -971,6 +1001,149 @@ private fun formatByteSize(bytes: Long): String {
         bytes < 1024L -> "$bytes B"
         bytes < 1024L * 1024L -> "${bytes / 1024L} KB"
         else -> "%.1f MB".format(bytes / (1024f * 1024f))
+    }
+}
+
+@Composable
+private fun ConsolidatedMasterPackCard(
+    summary: ConsolidatedPackSummary?,
+    currentIconCount: Int,
+    currentActiveRuleCount: Int,
+    currentCandidateRuleCount: Int,
+    packCount: Int,
+    isBusy: Boolean,
+    onConsolidateNow: () -> Unit,
+    onSaveZip: (File) -> Unit,
+    onShareZip: (File) -> Unit,
+    onNavigateToExportCenter: () -> Unit
+) {
+    val zipFile = summary?.zipFilePath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() }
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f), RoundedCornerShape(18.dp))
+            .testTag("consolidated_master_pack_card")
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "汇总完整包（去重整理）",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                Text(
+                    text = if (zipFile != null) "已自动生成" else "待整理",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (zipFile != null) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (zipFile != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer)
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+
+            if (summary != null) {
+                Text(
+                    text = "已合并 ${summary.sourcePackCount} 套来源包：保留 ${summary.finalIconCount} 枚唯一图标（清理 ${summary.duplicateIconsRemoved} 个重复），整理 ${summary.finalActiveRuleCount} 条生效规则与 ${summary.finalCandidateRuleCount} 条候选（去除 ${summary.duplicateRulesRemoved} 条冗余规则）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (zipFile != null) {
+                    Text(
+                        text = "汇总包文件：${summary.zipFileName} · ${formatByteSize(summary.zipSizeBytes)}（含 appfilter.xml / mapping.json / icons/）",
+                        style = TabularNumberStyle,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            } else {
+                Text(
+                    text = "当前工程共有 $packCount 组来源包、$currentIconCount 枚图标、$currentActiveRuleCount 条生效规则（$currentCandidateRuleCount 条候选）。点击下方按钮用 12 线程自动去重整理并生成完整汇总包。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onConsolidateNow,
+                    enabled = !isBusy,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("consolidate_now_button")
+                ) {
+                    if (isBusy) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                        Spacer(Modifier.width(6.dp))
+                        Text("整理中…", maxLines = 1)
+                    } else {
+                        Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (zipFile != null) "12线程重新整理" else "整理并生成汇总包", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onNavigateToExportCenter,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("consolidated_to_export_center_button")
+                ) {
+                    Text("打包 APK", maxLines = 1)
+                }
+            }
+
+            if (zipFile != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onSaveZip(zipFile) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .testTag("save_consolidated_zip_button")
+                    ) {
+                        Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("保存汇总 ZIP", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { onShareZip(zipFile) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .testTag("share_consolidated_zip_button")
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("分享汇总 ZIP", maxLines = 1)
+                    }
+                }
+            }
+        }
     }
 }
 

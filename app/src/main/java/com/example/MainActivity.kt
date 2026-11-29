@@ -122,6 +122,8 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
     val isScanningDuplicates by viewModel.isScanningDuplicates.collectAsStateWithLifecycle()
     val duplicateClusters by viewModel.duplicateClusters.collectAsStateWithLifecycle()
     val resolvedAppMappings by viewModel.resolvedAppMappings.collectAsStateWithLifecycle()
+    val consolidatedSummary by viewModel.consolidatedSummary.collectAsStateWithLifecycle()
+    val consolidationState by viewModel.consolidationState.collectAsStateWithLifecycle()
     val importState by viewModel.importState.collectAsStateWithLifecycle()
     val exportState by viewModel.exportState.collectAsStateWithLifecycle()
     val preFlightReport by viewModel.preFlightReport.collectAsStateWithLifecycle()
@@ -168,11 +170,11 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
     }
 
     val importIconsLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
             ensureNotificationPermission()
-            viewModel.enqueueImportUri(uri)
+            viewModel.enqueueImportUris(uris)
         }
     }
 
@@ -373,6 +375,8 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
                                 bindings = bindings,
                                 globalRecipe = globalRecipe,
                                 importState = importState,
+                                consolidatedSummary = consolidatedSummary,
+                                consolidationState = consolidationState,
                                 onPickPackArchive = {
                                     importIconsLauncher.launch(
                                         arrayOf(
@@ -392,6 +396,17 @@ fun IconCraftApp(viewModel: ProjectViewModel = viewModel()) {
                                             "*/*"
                                         )
                                     )
+                                },
+                                onConsolidateNow = viewModel::consolidateAndBuildMasterPack,
+                                onSaveConsolidatedZip = { file ->
+                                    pendingSaveFile = file
+                                    saveExportLauncher.launch(file.name)
+                                },
+                                onShareConsolidatedZip = { file ->
+                                    shareFile(file, "application/zip")
+                                },
+                                onNavigateToExportCenter = {
+                                    navigateToTab(StudioTab.EXPORT_CENTER.route)
                                 },
                                 onExportPackGroup = viewModel::exportPackGroupArchive,
                                 onDeletePackGroup = viewModel::deletePackGroup,

@@ -28,6 +28,8 @@ import com.example.data.model.PreFlightReport
 import com.example.data.model.UndoRedoManager
 import com.example.data.repository.IconCraftRepository
 import com.example.engine.AppScannerEngine
+import com.example.engine.ConsolidatedPackSummary
+import com.example.engine.ConsolidationEngine
 import com.example.engine.IconProcessor
 import com.example.engine.PackExportGenerators
 import com.example.engine.PreFlightSanitizer
@@ -129,6 +131,12 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
     private val _duplicateClusters = MutableStateFlow<List<DuplicateCluster>?>(null)
     val duplicateClusters: StateFlow<List<DuplicateCluster>?> = _duplicateClusters.asStateFlow()
 
+    private val _consolidatedSummary = MutableStateFlow<ConsolidatedPackSummary?>(null)
+    val consolidatedSummary: StateFlow<ConsolidatedPackSummary?> = _consolidatedSummary.asStateFlow()
+
+    private val _consolidationState = MutableStateFlow(WorkerProgressState())
+    val consolidationState: StateFlow<WorkerProgressState> = _consolidationState.asStateFlow()
+
     private val _importState = MutableStateFlow(WorkerProgressState())
     val importState: StateFlow<WorkerProgressState> = _importState.asStateFlow()
 
@@ -188,6 +196,7 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
             }
             _activeProjectId.value = targetId
             settingsStore.setActiveProjectId(targetId)
+            refreshConsolidatedSummary(targetId)
             if (repository.getApps(targetId).isEmpty()) {
                 scanAppsInternal(targetId, silent = true)
             }
@@ -201,6 +210,13 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
             _editingIconId.value = null
             _activeProjectId.value = projectId
             settingsStore.setActiveProjectId(projectId)
+            refreshConsolidatedSummary(projectId)
+        }
+    }
+
+    private suspend fun refreshConsolidatedSummary(projectId: String) {
+        _consolidatedSummary.value = withContext(Dispatchers.IO) {
+            ConsolidationEngine.loadSavedSummary(projectId, repository.fileVault)
         }
     }
 
@@ -670,19 +686,31 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
     // --- Tab 2: Icons & Deduplication ---
 
     fun enqueueImportUri(uri: Uri) {
+        enqueueImportUris(listOf(uri))
+    }
+
+    fun enqueueImportUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
         val pid = _activeProjectId.value ?: return
-        val fileName = resolveDisplayName(getApplication(), uri) ?: "import_pack.zip"
+        val appCtx = getApplication<Application>()
+        val uriStrings = uris.map { it.toString() }.toTypedArray()
+        val fileNames = uris.mapIndexed { idx, uri ->
+            resolveDisplayName(appCtx, uri) ?: "import_pack_${idx + 1}.zip"
+        }.toTypedArray()
+
         val req = OneTimeWorkRequestBuilder<ImportPackWorker>()
             .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             .setInputData(
                 workDataOf(
                     ImportPackWorker.KEY_PROJECT_ID to pid,
-                    ImportPackWorker.KEY_URI to uri.toString(),
-                    ImportPackWorker.KEY_FILE_NAME to fileName
+                    ImportPackWorker.KEY_URIS to uriStrings,
+                    ImportPackWorker.KEY_FILE_NAMES to fileNames,
+                    ImportPackWorker.KEY_AUTO_CONSOLIDATE to true
                 )
             )
             .build()
 
+        val label = if (fileNames.size == 1) fileNames.first() else "${fileNames.size} 个图标资源文件"
         workManager.enqueueUniqueWork("iconcraft_import", ExistingWorkPolicy.REPLACE, req)
         viewModelScope.launch {
             workManager.getWorkInfoByIdFlow(req.id).collect { info ->
@@ -692,12 +720,13 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
                         _importState.value = WorkerProgressState(
                             isRunning = true,
                             progress = info.progress.getInt(ImportPackWorker.KEY_PROGRESS, 5),
-                            message = info.progress.getString(ImportPackWorker.KEY_MESSAGE) ?: "正在导入 $fileName…"
+                            message = info.progress.getString(ImportPackWorker.KEY_MESSAGE) ?: "正在 12 线程导入 $label…"
                         )
                     }
                     WorkInfo.State.SUCCEEDED -> {
                         _importState.value = WorkerProgressState(isRunning = false, progress = 100)
-                        _snackbarMessages.tryEmit(info.outputData.getString(ImportPackWorker.KEY_MESSAGE) ?: "导入完成")
+                        refreshConsolidatedSummary(pid)
+                        _snackbarMessages.tryEmit(info.outputData.getString(ImportPackWorker.KEY_MESSAGE) ?: "导入与汇总整理完成")
                     }
                     WorkInfo.State.FAILED, WorkInfo.State.CANCELLED -> {
                         _importState.value = WorkerProgressState(isRunning = false)
@@ -705,6 +734,37 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
                     }
                     else -> Unit
                 }
+            }
+        }
+    }
+
+    fun consolidateAndBuildMasterPack() {
+        val pid = _activeProjectId.value ?: return
+        val proj = activeProject.value ?: return
+        if (_consolidationState.value.isRunning || _importState.value.isRunning) return
+        viewModelScope.launch {
+            _consolidationState.value = WorkerProgressState(isRunning = true, progress = 5, message = "正在启动 12 线程整理与去重…")
+            runCatching {
+                ConsolidationEngine.consolidateAndBuildMasterPackSuspend(
+                    project = proj,
+                    repository = repository,
+                    onProgress = { pct, msg ->
+                        _consolidationState.value = WorkerProgressState(
+                            isRunning = true,
+                            progress = pct,
+                            message = msg
+                        )
+                    }
+                )
+            }.onSuccess { summary ->
+                _consolidatedSummary.value = summary
+                _consolidationState.value = WorkerProgressState(isRunning = false, progress = 100)
+                _snackbarMessages.tryEmit(
+                    "汇总包整理完成：${summary.finalIconCount} 枚图标（清理 ${summary.duplicateIconsRemoved} 个重复），${summary.finalActiveRuleCount} 条生效规则"
+                )
+            }.onFailure { err ->
+                _consolidationState.value = WorkerProgressState(isRunning = false)
+                _snackbarMessages.tryEmit("汇总整理失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -1034,7 +1094,12 @@ class ProjectViewModel(application: Application) : AndroidViewModel(application)
             }
 
             // 2. Pigeonhole 6-band 10-bit LSH over 64-bit dHash (guarantees finding every pair with Hamming distance <= 5)
-            val remaining = allIcons.filter { !visited.contains(it.iconId) }
+            // Skip zero / ultra-low-entropy dHash (e.g. solid flat-color images) since lacking luminance gradients makes Hamming-5 meaningless across different colors.
+            val remaining = allIcons.filter {
+                !visited.contains(it.iconId) &&
+                    it.dHash != 0L &&
+                    java.lang.Long.bitCount(it.dHash) >= 4
+            }
             if (remaining.size < 2) return clusters
 
             val bandTables = Array(6) { HashMap<Int, MutableList<IconAssetEntity>>() }

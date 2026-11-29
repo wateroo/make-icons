@@ -26,6 +26,9 @@ class FileVault(private val context: Context) {
     fun packIconsDir(projectId: String, folderSlug: String): File =
         File(packDir(projectId, folderSlug), "icons").apply { mkdirs() }
 
+    fun consolidatedDir(projectId: String): File =
+        File(rootDir, "projects/$projectId/consolidated_pack").apply { mkdirs() }
+
     fun keystoreDir(): File =
         File(rootDir, "keystore").apply { mkdirs() }
 

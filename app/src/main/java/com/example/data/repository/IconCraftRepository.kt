@@ -378,9 +378,12 @@ class IconCraftRepository(
 
     suspend fun deleteIcons(projectId: String, iconIds: List<String>) {
         if (iconIds.isEmpty()) return
-        val existing = iconIds.mapNotNull { dao.getIconById(it) }
-        dao.deleteBindingsByIconIds(projectId, iconIds)
-        dao.deleteIconsByIds(iconIds)
+        val existing = mutableListOf<IconAssetEntity>()
+        for (chunk in iconIds.chunked(500)) {
+            chunk.mapNotNullTo(existing) { dao.getIconById(it) }
+            dao.deleteBindingsByIconIds(projectId, chunk)
+            dao.deleteIconsByIds(chunk)
+        }
         existing.forEach { fileVault.deleteIconFiles(projectId, it.iconId, it.originalFilePath) }
     }
 
@@ -463,7 +466,14 @@ class IconCraftRepository(
     }
 
     suspend fun deleteBindingsByIconIds(projectId: String, iconIds: List<String>) {
-        if (iconIds.isNotEmpty()) dao.deleteBindingsByIconIds(projectId, iconIds)
+        if (iconIds.isEmpty()) return
+        for (chunk in iconIds.chunked(500)) {
+            dao.deleteBindingsByIconIds(projectId, chunk)
+        }
+    }
+
+    suspend fun replaceBindingsForProject(projectId: String, newBindings: List<BindingRuleEntity>) {
+        dao.replaceBindingsForProject(projectId, newBindings)
     }
 
     suspend fun captureSnapshot(projectId: String, description: String): WorkspaceSnapshot {

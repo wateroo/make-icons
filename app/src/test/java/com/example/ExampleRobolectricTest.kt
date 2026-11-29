@@ -12,6 +12,7 @@ import com.example.data.local.IconAssetEntity
 import com.example.data.local.ProjectEntity
 import com.example.data.model.CraftPresets
 import com.example.data.model.ExportFormat
+import com.example.engine.ConsolidationEngine
 import com.example.engine.CraftRenderEngine
 import com.example.engine.ExternalApkResourceResolver
 import com.example.engine.PackExportGenerators
@@ -522,7 +523,10 @@ class ExampleRobolectricTest {
             IconAssetEntity("b1", "p", "ic_b1", "B1", "", "", "sha_b1", 0x1234_5678_9ABC_DEF0L, 512, 512),
             IconAssetEntity("b2", "p", "ic_b2", "B2", "", "", "sha_b2", 0x1234_5678_9ABC_DEF0L xor 0x0007L, 256, 256),
             // Distinct icon (Hamming distance > 5 across all bands)
-            IconAssetEntity("c1", "p", "ic_c1", "C1", "", "", "sha_c1", -1L, 512, 512)
+            IconAssetEntity("c1", "p", "ic_c1", "C1", "", "", "sha_c1", -1L, 512, 512),
+            // Two flat-color icons (dHash = 0L) with different SHA-256 must NOT merge
+            IconAssetEntity("d1", "p", "ic_d1", "D1", "", "", "sha_flat_red", 0L, 512, 512),
+            IconAssetEntity("d2", "p", "ic_d2", "D2", "", "", "sha_flat_blue", 0L, 512, 512)
         )
 
         val clusters = ProjectViewModel.computeDuplicateClusters(icons)
@@ -534,5 +538,168 @@ class ExampleRobolectricTest {
         val visualCluster = clusters.first { it.matchType == "视觉内容相似" }
         assertEquals("b1", visualCluster.primaryIcon.iconId)
         assertEquals(listOf("b2"), visualCluster.duplicates.map { it.iconId })
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun `12-thread consolidation deduplicates multiple imported packs into one complete master pack`() {
+        assertEquals(12, ProjectArchiveEngine.WORKER_CONCURRENCY)
+        assertEquals(12, StreamingApkPackager.WORKER_CONCURRENCY)
+        assertEquals(12, PackExportGenerators.WORKER_CONCURRENCY)
+        assertEquals(12, ConsolidationEngine.WORKER_CONCURRENCY)
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val fileVault = FileVault(context)
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.example.data.local.IconCraftDatabase::class.java
+        ).allowMainThreadQueries().build()
+
+        try {
+            val repo = com.example.data.repository.IconCraftRepository(context, db.iconCraftDao(), fileVault)
+            kotlinx.coroutines.runBlocking {
+                val proj = ProjectEntity(
+                    projectId = "p_consolidate",
+                    name = "ConsolidatedMaster",
+                    packageName = "com.iconcraft.pack.master",
+                    versionCode = 1,
+                    versionName = "1.0.0",
+                    author = "Tester",
+                    exportResolutionPx = 192,
+                    globalCraftRecipeJson = CraftPresets.FLYME_ALIVE.toJson()
+                )
+                repo.updateProject(proj)
+
+                fun makePatternPng(bgColor: Int, fgColor: Int, pattern: Int): ByteArray = ByteArrayOutputStream().use { out ->
+                    val b = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply { eraseColor(bgColor) }
+                    val c = android.graphics.Canvas(b)
+                    val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = fgColor }
+                    when (pattern) {
+                        0 -> {
+                            // Centered circle + upper notch
+                            c.drawCircle(32f, 32f, 20f, p)
+                            c.drawRect(8f, 8f, 56f, 16f, p)
+                        }
+                        1 -> {
+                            // Asymmetric vertical stripes on left side
+                            c.drawRect(6f, 6f, 22f, 58f, p)
+                            c.drawRect(28f, 18f, 36f, 58f, p)
+                        }
+                        else -> {
+                            // Diagonal blocks bottom-right to top-left
+                            c.drawRect(36f, 8f, 58f, 30f, p)
+                            c.drawRect(8f, 38f, 44f, 58f, p)
+                        }
+                    }
+                    b.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    b.recycle()
+                    out.toByteArray()
+                }
+                val wechatPng = makePatternPng(Color.rgb(20, 170, 80), Color.WHITE, 0)
+                val qqPng = makePatternPng(Color.rgb(20, 110, 230), Color.YELLOW, 1)
+                val alipayPng = makePatternPng(Color.rgb(10, 140, 255), Color.rgb(255, 190, 40), 2)
+
+                // Pack 1: has wechatPng (wechat) and qqPng (qq)
+                val zip1 = File(fileVault.tempBuildDir(), "pack1.zip")
+                ZipOutputStream(FileOutputStream(zip1)).use { zos ->
+                    zos.putNextEntry(ZipEntry("assets/appfilter.xml"))
+                    zos.write(
+                        """
+                        <resources>
+                            <item component="ComponentInfo{com.tencent.mm/.ui.LauncherUI}" drawable="ic_wechat" />
+                            <item component="ComponentInfo{com.tencent.mobileqq/.activity.SplashActivity}" drawable="ic_qq" />
+                        </resources>
+                        """.trimIndent().toByteArray()
+                    )
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry("res/drawable-nodpi/ic_wechat.png"))
+                    zos.write(wechatPng)
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry("res/drawable-nodpi/ic_qq.png"))
+                    zos.write(qqPng)
+                    zos.closeEntry()
+                }
+
+                // Pack 2: has duplicate wechatPng (wechat -> exact duplicate!), plus alipayPng (alipay)
+                val zip2 = File(fileVault.tempBuildDir(), "pack2.zip")
+                ZipOutputStream(FileOutputStream(zip2)).use { zos ->
+                    zos.putNextEntry(ZipEntry("assets/appfilter.xml"))
+                    zos.write(
+                        """
+                        <resources>
+                            <item component="ComponentInfo{com.tencent.mm/.ui.LauncherUI}" drawable="ic_wx_dup" />
+                            <item component="ComponentInfo{com.eg.android.AlipayGphone/.AlipayLogin}" drawable="ic_alipay" />
+                        </resources>
+                        """.trimIndent().toByteArray()
+                    )
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry("res/drawable-nodpi/ic_wx_dup.png"))
+                    zos.write(wechatPng)
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry("res/drawable-nodpi/ic_alipay.png"))
+                    zos.write(alipayPng)
+                    zos.closeEntry()
+                }
+
+                val (activeComps, activePkgs) = repo.getActiveTargetKeys("p_consolidate")
+                val res1 = ProjectArchiveEngine.importExternalArchiveFileSuspend(
+                    archiveFile = zip1,
+                    projectId = "p_consolidate",
+                    isApkHint = false,
+                    fileVault = fileVault,
+                    packDisplayName = "AlphaPack.zip",
+                    activeComponents = activeComps,
+                    activePackages = activePkgs
+                ) { _, _ -> }
+                repo.upsertPack(res1.pack)
+                repo.insertImportChunk(res1.icons, res1.bindings)
+
+                val res2 = ProjectArchiveEngine.importExternalArchiveFileSuspend(
+                    archiveFile = zip2,
+                    projectId = "p_consolidate",
+                    isApkHint = false,
+                    fileVault = fileVault,
+                    packDisplayName = "BetaPack.zip",
+                    activeComponents = activeComps,
+                    activePackages = activePkgs
+                ) { _, _ -> }
+                repo.upsertPack(res2.pack)
+                repo.insertImportChunk(res2.icons, res2.bindings)
+
+                zip1.delete()
+                zip2.delete()
+
+                // Before consolidation: 4 icons (including duplicate red), 4 rules (including duplicate wechat->red pair)
+                assertEquals(4, repo.getIcons("p_consolidate").size)
+                assertEquals(4, repo.getBindings("p_consolidate").size)
+
+                val summary = ConsolidationEngine.consolidateAndBuildMasterPackSuspend(proj, repo)
+
+                // After consolidation: 3 unique icons (1 duplicate removed), 3 deduplicated active rules (1 duplicate rule removed)
+                assertEquals(4, summary.originalIconCount)
+                assertEquals(3, summary.finalIconCount)
+                assertEquals(1, summary.duplicateIconsRemoved)
+                assertEquals(4, summary.originalRuleCount)
+                assertEquals(3, summary.finalActiveRuleCount)
+                assertEquals(1, summary.duplicateRulesRemoved)
+
+                assertEquals(3, repo.getIcons("p_consolidate").size)
+                assertEquals(3, repo.getBindings("p_consolidate").size)
+
+                val consolidatedZip = File(summary.zipFilePath)
+                assertTrue(consolidatedZip.exists())
+                ZipFile(consolidatedZip).use { zf ->
+                    assertNotNull(zf.getEntry("appfilter.xml"))
+                    assertNotNull(zf.getEntry("drawable.xml"))
+                    assertNotNull(zf.getEntry("icon_pack.xml"))
+                    assertNotNull(zf.getEntry("mapping.json"))
+                    assertNotNull(zf.getEntry("consolidation_report.json"))
+                    assertEquals(3, zf.entries().asSequence().count { it.name.startsWith("icons/") && it.name.endsWith(".png") })
+                }
+                assertNotNull(ConsolidationEngine.loadSavedSummary("p_consolidate", fileVault))
+            }
+        } finally {
+            db.close()
+        }
     }
 }

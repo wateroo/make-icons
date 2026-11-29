@@ -31,11 +31,10 @@ import java.util.zip.ZipOutputStream
 @OptIn(ExperimentalCoroutinesApi::class)
 object StreamingApkPackager {
 
-    private val workerConcurrency: Int
-        get() = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+    const val WORKER_CONCURRENCY = 12
 
     private fun parallelWorkerDispatcher() =
-        Dispatchers.Default.limitedParallelism(workerConcurrency)
+        Dispatchers.IO.limitedParallelism(WORKER_CONCURRENCY)
 
     fun buildSignedApk(
         project: ProjectEntity,
@@ -72,7 +71,7 @@ object StreamingApkPackager {
         val completed = AtomicInteger(0)
         val worker = parallelWorkerDispatcher()
 
-        for (batch in plan.icons.chunked(24)) {
+        for (batch in plan.icons.chunked(36)) {
             coroutineScope {
                 batch.map { entry ->
                     async(worker) {
@@ -91,7 +90,7 @@ object StreamingApkPackager {
                         val done = completed.incrementAndGet()
                         if (done % 12 == 0 || done == total) {
                             val pct = 10 + (done * 55 / total)
-                            onProgress(pct, "多线程并发渲染 $done/$total (${resPx}px nodpi)…")
+                            onProgress(pct, "$WORKER_CONCURRENCY 线程并发渲染 $done/$total (${resPx}px nodpi)…")
                         }
                     }
                 }.awaitAll()
@@ -258,11 +257,10 @@ object StreamingApkPackager {
 @OptIn(ExperimentalCoroutinesApi::class)
 object PackExportGenerators {
 
-    private val workerConcurrency: Int
-        get() = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+    const val WORKER_CONCURRENCY = 12
 
     private fun parallelWorkerDispatcher() =
-        Dispatchers.Default.limitedParallelism(workerConcurrency)
+        Dispatchers.IO.limitedParallelism(WORKER_CONCURRENCY)
 
     fun buildStandardZip(
         project: ProjectEntity,
@@ -326,7 +324,7 @@ object PackExportGenerators {
             writeBitmapEntry(zos, "icons/iconupon.png", uponBmp)
             backBmp.recycle(); maskBmp.recycle(); uponBmp.recycle()
 
-            for (batch in plan.icons.chunked(24)) {
+            for (batch in plan.icons.chunked(36)) {
                 val encodedBatch = coroutineScope {
                     batch.map { entry ->
                         async(worker) {
@@ -344,7 +342,7 @@ object PackExportGenerators {
 
                             val done = completed.incrementAndGet()
                             if (done % 12 == 0 || done == total) {
-                                onProgress(15 + (done * 80 / total), "多线程打包标准 ZIP $done/$total…")
+                                onProgress(15 + (done * 80 / total), "$WORKER_CONCURRENCY 线程打包标准 ZIP $done/$total…")
                             }
                             entry.safeResName to pngBytes
                         }
@@ -407,7 +405,7 @@ object PackExportGenerators {
         ZipOutputStream(BufferedOutputStream(FileOutputStream(outFile), 65536)).use { zos ->
             writeStringEntry(zos, "description.xml", descXml)
 
-            for (batch in targets.chunked(24)) {
+            for (batch in targets.chunked(36)) {
                 val encodedBatch = coroutineScope {
                     batch.map { (pkg, iconEntry) ->
                         async(worker) {
@@ -424,8 +422,8 @@ object PackExportGenerators {
                             rendered.recycle()
 
                             val done = completed.incrementAndGet()
-                            if (done % 10 == 0 || done == total) {
-                                onProgress(15 + (done * 80 / total), "多线程生成 Flyme 包 $done/$total…")
+                            if (done % 12 == 0 || done == total) {
+                                onProgress(15 + (done * 80 / total), "$WORKER_CONCURRENCY 线程生成 Flyme 包 $done/$total…")
                             }
                             pkg to pngBytes
                         }

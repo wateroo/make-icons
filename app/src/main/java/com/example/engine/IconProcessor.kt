@@ -106,9 +106,24 @@ object IconProcessor {
     }
 
     fun computeSha256Png(bitmap: Bitmap): String {
-        val baos = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.PNG, 100, baos)
-        return computeSha256Bytes(baos.toByteArray())
+        val w = bitmap.width
+        val h = bitmap.height
+        val md = MessageDigest.getInstance("SHA-256")
+        val header = java.nio.ByteBuffer.allocate(8).putInt(w).putInt(h).array()
+        md.update(header)
+        if (w > 0 && h > 0) {
+            val row = IntArray(w)
+            val byteBuf = java.nio.ByteBuffer.allocate(w * 4)
+            for (y in 0 until h) {
+                bitmap.getPixels(row, 0, w, 0, y, w, 1)
+                byteBuf.clear()
+                for (px in row) {
+                    byteBuf.putInt(px)
+                }
+                md.update(byteBuf.array(), 0, w * 4)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     fun computeSha256Bytes(bytes: ByteArray): String {
